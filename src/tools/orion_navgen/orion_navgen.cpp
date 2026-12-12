@@ -580,7 +580,9 @@ namespace
                             if (s->smax < l->smax && int(s->smax) > ground)
                                 ground = int(s->smax);
 
-                        bool const deep = ground < 0 || int(l->smax) - ground >= swim;
+                        // Without any floor under it, the water runs under a floor above (a cave whose floor is higher than the
+                        // building's water plane): not swimmable.
+                        bool const deep = ground >= 0 && int(l->smax) - ground >= swim;
                         if (char const* probe = std::getenv("ORION_NAV_PROBE"))
                         {
                             float px = 0, py = 0;
