@@ -359,6 +359,8 @@ namespace
 
     // A jump or drop link, in Recast coordinates: from a (on an edge) to b (where it lands). Kind 0 walks off, 1 jumps, 2 jumps
     // over water (a stream or puddle: routes take these rather than wading or swimming).
+    // Link kind: 0 walk off, 1 jump, 2 jump over water; LinkShortcut is or'ed in when walking is about as short (hurry only).
+    constexpr uint8 LinkShortcut = 4;
     struct Link
     {
         float a[3];
@@ -376,7 +378,7 @@ namespace
         bool coarsened = false;                              // a fine tile rebuilt with coarse cells after that
         int objectCells = 0;                                 // cells tagged "on an object"
         std::vector<Link> links;                             // jump and drop links starting in this tile
-        int prunedLinks = 0;                                 // links dropped because walking is about as short
+        int prunedLinks = 0;                                 // links marked as shortcuts (walking is about as short)
         double seconds = 0;
     };
 
@@ -979,10 +981,10 @@ namespace
                 }
         }
 
-        // Drop jumps that walking almost matches: a hop over a table or a plinth to the same floor a few steps around saves
-        // nothing and only looks odd. A link is kept when its landing can't be walked to within max(1.5 x its length, its
-        // length + 4 yards) over walkable ground (furniture tops excluded); a walk-off or jump that walking can't reach
-        // that soon (down off a balustrade, up a ledge, across a gap) stays.
+        // Shortcuts: a jump whose landing can be walked to within max(1.5 x its length, its length + 4 yards) over walkable
+        // ground (furniture tops excluded) saves only a few steps: a hop over a table, a plinth or a rail corner. It gets
+        // LinkShortcut, which only hurried routes use (like furniture tops); a calm bot walks around. A walk-off or jump that
+        // walking can't match that soon (down off a balustrade, up a ledge, across a gap) stays a normal link.
         {
             int const w = chf->width, h = chf->height;
             float const ox = chf->bmin[0], oy = chf->bmin[1], oz = chf->bmin[2];
@@ -1016,9 +1018,9 @@ namespace
                         cellOf[std::size_t(i)] = x + z * w;
                 }
 
-            std::vector<Link> kept;
+            std::vector<Link> kept;  // all links, the shortcuts marked
             kept.reserve(out.links.size());
-            for (Link const& l : out.links)
+            for (Link l : out.links)
             {
                 float const len = std::hypot(l.b[0] - l.a[0], l.b[2] - l.a[2]);
                 float const budget = std::max(1.5f * len, len + 4.f) / cs;  // in cells
@@ -1082,10 +1084,12 @@ namespace
                         dist[std::size_t(t)] = std::numeric_limits<float>::infinity();
                     touched.clear();
                 }
-                if (!shortWalk)
-                    kept.push_back(l);
+                if (shortWalk)
+                    l.kind = uint8(l.kind | LinkShortcut);
+                kept.push_back(l);
             }
-            out.prunedLinks += int(out.links.size() - kept.size());
+            for (Link const& k : kept)
+                out.prunedLinks += (k.kind & LinkShortcut) ? 1 : 0;
             out.links.swap(kept);
         }
 
@@ -1315,7 +1319,7 @@ int main(int argc, char** argv)
             links += int(r.links.size());
             prunedLinks += r.prunedLinks;
             for (auto const& k : r.links)
-                if (k.kind == 2)
+                if ((k.kind & 3) == 2)
                 {
                     ++waterLinks;
                     if (std::getenv("ORION_NAV_WATERLINKS"))
@@ -1384,7 +1388,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water, " + std::to_string(prunedLinks) + " dropped as walkable)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
+                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water, " + std::to_string(prunedLinks) + " hurry-only shortcuts)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };

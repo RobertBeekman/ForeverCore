@@ -46,13 +46,13 @@ for my $file (glob("$base.f.*.txt")) {
 }
 
 # Jump and drop links: L <kind> start landing.
-my %links = map { $_ => [] } qw(linkDrop linkJump linkWater);
+my %links = map { $_ => [] } qw(linkDrop linkJump linkWater linkShortcut);
 for my $file (glob("$base.l.*.txt")) {
     open my $fh, "<", $file or die "$file: $!";
     while (<$fh>) {
         my (undef, $kind, @v) = split;
         next unless @v == 6;
-        push @{ $links{ $kind == 2 ? "linkWater" : $kind == 1 ? "linkJump" : "linkDrop" } }, @v;
+        push @{ $links{ $kind & 4 ? "linkShortcut" : $kind == 2 ? "linkWater" : $kind == 1 ? "linkJump" : "linkDrop" } }, @v;
     }
 }
 
