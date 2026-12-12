@@ -35,6 +35,7 @@
 #include <condition_variable>
 #include <cmath>
 #include <limits>
+#include <queue>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -375,6 +376,7 @@ namespace
         bool coarsened = false;                              // a fine tile rebuilt with coarse cells after that
         int objectCells = 0;                                 // cells tagged "on an object"
         std::vector<Link> links;                             // jump and drop links starting in this tile
+        int prunedLinks = 0;                                 // links dropped because walking is about as short
         double seconds = 0;
     };
 
@@ -977,6 +979,116 @@ namespace
                 }
         }
 
+        // Drop jumps that walking almost matches: a hop over a table or a plinth to the same floor a few steps around saves
+        // nothing and only looks odd. A link is kept when its landing can't be walked to within max(1.5 x its length, its
+        // length + 4 yards) over walkable ground (furniture tops excluded); a walk-off or jump that walking can't reach
+        // that soon (down off a balustrade, up a ledge, across a gap) stays.
+        {
+            int const w = chf->width, h = chf->height;
+            float const ox = chf->bmin[0], oy = chf->bmin[1], oz = chf->bmin[2];
+            auto spanAt = [&](float px, float py, float pz) -> int
+            {
+                int const cx = int(std::floor((px - ox) / cs)), cz = int(std::floor((pz - oz) / cs));
+                if (cx < 0 || cz < 0 || cx >= w || cz >= h)
+                    return -1;
+                rcCompactCell const& c = chf->cells[cx + cz * w];
+                int best = -1;
+                float bestD = 0.5f;
+                for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                {
+                    float const d = std::fabs(oy + chf->spans[i].y * ch - py);
+                    if (chf->areas[i] != RC_NULL_AREA && d < bestD)
+                        best = i, bestD = d;
+                }
+
+                return best;
+            };
+            auto walkable = [&](int i) { uint8 const a = chf->areas[i]; return a != RC_NULL_AREA && !((a - 1) & 32); };
+
+            std::vector<float> dist(std::size_t(chf->spanCount), std::numeric_limits<float>::infinity());
+            std::vector<int> touched;
+            std::vector<int> cellOf(std::size_t(chf->spanCount));
+            for (int z = 0; z < h; ++z)
+                for (int x = 0; x < w; ++x)
+                {
+                    rcCompactCell const& c = chf->cells[x + z * w];
+                    for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                        cellOf[std::size_t(i)] = x + z * w;
+                }
+
+            std::vector<Link> kept;
+            kept.reserve(out.links.size());
+            for (Link const& l : out.links)
+            {
+                float const len = std::hypot(l.b[0] - l.a[0], l.b[2] - l.a[2]);
+                float const budget = std::max(1.5f * len, len + 4.f) / cs;  // in cells
+                int const from = spanAt(l.a[0], l.a[1], l.a[2]), to = spanAt(l.b[0], l.b[1], l.b[2]);
+                bool shortWalk = false;
+                if (from >= 0 && to >= 0 && walkable(from))
+                {
+                    using Item = std::pair<float, int>;
+                    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+                    dist[std::size_t(from)] = 0.f;
+                    touched.push_back(from);
+                    open.emplace(0.f, from);
+                    while (!open.empty())
+                    {
+                        auto [d, i] = open.top();
+                        open.pop();
+                        if (d > dist[std::size_t(i)])
+                            continue;
+                        if (i == to)
+                        {
+                            shortWalk = true;
+                            break;
+                        }
+                        rcCompactSpan const& s = chf->spans[i];
+                        int const cx = cellOf[std::size_t(i)] % w, cz = cellOf[std::size_t(i)] / w;
+                        for (int dir = 0; dir < 4; ++dir)
+                        {
+                            int const con = rcGetCon(s, dir);
+                            if (con == RC_NOT_CONNECTED)
+                                continue;
+                            int const nx = cx + rcGetDirOffsetX(dir), nz = cz + rcGetDirOffsetY(dir);
+                            int const ni = int(chf->cells[nx + nz * w].index) + con;
+                            if (!walkable(ni))
+                                continue;
+                            float const nd = d + 1.f;
+                            if (nd <= budget && nd < dist[std::size_t(ni)])
+                            {
+                                if (std::isinf(dist[std::size_t(ni)]))
+                                    touched.push_back(ni);
+                                dist[std::size_t(ni)] = nd;
+                                open.emplace(nd, ni);
+                            }
+                            // The diagonal through this neighbour (8-way walking, so a corner costs 1.41 cells, not 2).
+                            rcCompactSpan const& ns = chf->spans[ni];
+                            int const dir2 = (dir + 1) & 3, con2 = rcGetCon(ns, dir2);
+                            if (con2 == RC_NOT_CONNECTED)
+                                continue;
+                            int const mx = nx + rcGetDirOffsetX(dir2), mz = nz + rcGetDirOffsetY(dir2);
+                            int const mi = int(chf->cells[mx + mz * w].index) + con2;
+                            float const md = d + 1.41421f;
+                            if (walkable(mi) && md <= budget && md < dist[std::size_t(mi)])
+                            {
+                                if (std::isinf(dist[std::size_t(mi)]))
+                                    touched.push_back(mi);
+                                dist[std::size_t(mi)] = md;
+                                open.emplace(md, mi);
+                            }
+                        }
+                    }
+                    for (int t : touched)
+                        dist[std::size_t(t)] = std::numeric_limits<float>::infinity();
+                    touched.clear();
+                }
+                if (!shortWalk)
+                    kept.push_back(l);
+            }
+            out.prunedLinks += int(out.links.size() - kept.size());
+            out.links.swap(kept);
+        }
+
         // ORION_NAV_DUMP: this tile's jump and drop links near the point, for the 3D viewer (L <kind> start landing, WoW
         // coordinates; kind 0 walk-off, 1 jump, 2 jump over water).
         if (char const* dump = std::getenv("ORION_NAV_DUMP"))
@@ -1188,7 +1300,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0, prunedLinks = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -1201,6 +1313,7 @@ int main(int argc, char** argv)
             failed += r.layersFailed ? 1 : 0;
             objectCells += r.objectCells;
             links += int(r.links.size());
+            prunedLinks += r.prunedLinks;
             for (auto const& k : r.links)
                 if (k.kind == 2)
                 {
@@ -1271,7 +1384,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
+                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water, " + std::to_string(prunedLinks) + " dropped as walkable)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };
