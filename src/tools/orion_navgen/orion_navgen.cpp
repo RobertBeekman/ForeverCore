@@ -3,8 +3,9 @@
 // Geometry comes from TerrainBuilder (terrain, buildings, small models, liquids); everything after that is Orion's own:
 //  - each 533-yard map tile becomes 32 x 32 Detour tiles of 16.7 yards, built in parallel;
 //  - Detour tiles touching a building use 0.107-yard cells, the rest 0.214 (thin models still block there); cell height 0.1;
-//  - player body rules: 50 degree slopes, 0.94 step, 0.3055 radius, 1.0 minimum height (the smallest playable body);
-//  - per cell: headroom band from terrain and buildings only (small models don't stop you by height), indoor, and "on an object"
+//  - player body rules: 50 degree slopes, 0.94 step, 0.3055 radius, 1.11 minimum height (the smallest playable body);
+//  - per cell: headroom band from terrain and buildings only (small models don't stop you by height), measured to the lowest
+//    surface above anywhere within the body's radius (a sloping plank beside you hits your head), indoor, and "on an object"
 //    (the top of a chair, table or crate you'd climb onto: only a hurried route uses those).
 //
 // Output is for Detour's tile cache, so Orion can drop live objects (chairs, closed doors) onto the mesh at run time: compressed
@@ -12,7 +13,8 @@
 //  <out>/MMMM.onav: dtNavMeshParams plus the tile cache settings for fine and coarse tiles.
 //  <out>/MMMM_XX_YY.otile: every compressed layer of that map tile, each with the cache (fine or coarse) it belongs to.
 // Usage: orion_navgen <map> <tileX,tileY>[;<tileX,tileY>...] [--threads N] [--input dir] [--out dir]
-// Polygon flags (Orion sets them when it builds the tiles): terrain bit (ground 0x1, water 0x4, magma 0x8) | headroom band << 8 |
+// Polygon flags (Orion sets them when it builds the tiles): terrain bit (ground 0x1, water 0x4, magma 0x8) | headroom band << 8
+// (under 1.62, under 2.04, under 2.75, more) | headroom under 1.62 / 2.04 / 2.75 as bits 5-7 (for excluding by body height) |
 // indoor << 10 | on an object << 11.
 
 #include "DB2FileLoader.h"
@@ -62,7 +64,11 @@ namespace
     constexpr float MaxSlopeDegrees = 50.f;
     constexpr float StepHeight = 0.94f;
     constexpr float BodyRadius = 0.3055f;
-    constexpr float MinBodyHeight = 1.0f;                 // the smallest playable body (gnome 1.056) fits
+    constexpr float MinBodyHeight = 1.11f;                // the smallest playable body (gnome 1.056 and 1.100) fits
+    // Headroom band edges: a body may use a band only where the band's lowest headroom is at least its height. Placed at the
+    // playable bodies (collision heights from the client's models): up to 1.62 gnomes, goblins and dwarves (1.53, 1.61); up to
+    // 2.04 the 2.03 races; up to 2.75 a female troll (2.43) and a dwarf on a ram (2.67); above that taller mounts.
+    constexpr float HeadroomEdges[3] = { 1.62f, 2.04f, 2.75f };
     constexpr float SwimDepth = 1.3f;                     // water this deep is swum, shallower waded (a dwarf floats with feet 1.3
                                                           // below the surface; other races still to measure)
     constexpr float BankRise = 5.f;                       // how far terrain can rise above water within one 4-yard water square
@@ -664,8 +670,33 @@ namespace
             }
         }
 
-        // Headroom band per walkable cell: the gap from the floor to the first terrain or building surface above. Cells whose floor
-        // is the top of a small model are candidates for "on an object".
+        // Headroom band per walkable cell: the gap from the floor to the first terrain or building surface above, anywhere within
+        // the body's radius: a plank sloping down beside the column stops the head even when straight up is clear (the wreck on
+        // the Zoram Strand). In the columns around, only undersides more than a step above the floor count, so the next tread of
+        // a staircase isn't a ceiling. Cells whose floor is the top of a small model are candidates for "on an object".
+        float const reachSq = BodyRadius * BodyRadius;
+        auto ceilingGap = [&](int x, int z, int floor) -> int
+        {
+            int gap = RC_SPAN_MAX_HEIGHT;
+            for (int dz = -radius; dz <= radius; ++dz)
+                for (int dx = -radius; dx <= radius; ++dx)
+                {
+                    int const nx = x + dx, nz = z + dz;
+                    if ((dx || dz) && float(dx * dx + dz * dz) * cs * cs > reachSq)
+                        continue;
+                    if (nx < 0 || nz < 0 || nx >= ceilingField->width || nz >= ceilingField->height)
+                        continue;
+                    int const above = (dx || dz) ? floor + climb : floor;
+                    for (rcSpan const* s = ceilingField->spans[nx + nz * ceilingField->width]; s; s = s->next)
+                        if (int(s->smin) > above)
+                        {
+                            gap = std::min(gap, int(s->smin) - floor);
+                            break;
+                        }
+                }
+
+            return gap;
+        };
         std::vector<uint8> onModel(std::size_t(chf->spanCount), 0);
         for (int z = 0; z < chf->height; ++z)
             for (int x = 0; x < chf->width; ++x)
@@ -682,16 +713,14 @@ namespace
                         continue;
                     bool indoor = false;
                     int floor = chf->spans[i].y;
-                    int gap = RC_SPAN_MAX_HEIGHT;
                     for (rcSpan const* s = ceilingField->spans[x + z * ceilingField->width]; s; s = s->next)
                         if (int(s->smin) > floor)
                         {
-                            gap = int(s->smin) - floor;
                             indoor = ceilingTagged && ceiling && s->area == 2;
                             break;
                         }
-                    float h = gap * ch;
-                    int band = h < 2.f ? 0 : h < 3.f ? 1 : h < 4.f ? 2 : 3;
+                    float h = ceilingGap(x, z, floor) * ch;
+                    int band = h < HeadroomEdges[0] ? 0 : h < HeadroomEdges[1] ? 1 : h < HeadroomEdges[2] ? 2 : 3;
                     chf->areas[i] = Code(KindGround, band, indoor);
 
                     if (objects)
