@@ -270,7 +270,8 @@ namespace
         int size = 0;
     };
 
-    // A jump or drop link, in Recast coordinates: from a (on an edge) to b (where it lands). Kind 0 walks off, 1 jumps.
+    // A jump or drop link, in Recast coordinates: from a (on an edge) to b (where it lands). Kind 0 walks off, 1 jumps, 2 jumps
+    // over water (a stream or puddle: routes take these rather than wading or swimming).
     struct Link
     {
         float a[3];
@@ -636,6 +637,23 @@ namespace
                 return std::numeric_limits<float>::quiet_NaN();
             };
 
+            // Whether a column has a water surface from 3 yards below y up to half a yard above it (what a jump passes over).
+            auto waterAt = [&](int cx, int cz, float y) -> bool
+            {
+                if (cx < 0 || cz < 0 || cx >= w || cz >= h)
+                    return false;
+                rcCompactCell const& c = chf->cells[cx + cz * w];
+                for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                {
+                    uint8 const a = chf->areas[i];
+                    float const fy = oy + chf->spans[i].y * ch;
+                    if (a != RC_NULL_AREA && ((a - 1) & 3) == KindWater && fy > y - 3.f && fy < y + 0.5f)
+                        return true;
+                }
+
+                return false;
+            };
+
             // The highest solid top in a column that the body ([feet, feet + LinkBodyHeight]) overlaps, or NaN when clear.
             // Outside the field counts as blocked (unknown).
             auto hit = [&](float px, float pz, float feet, bool& outside) -> float
@@ -703,7 +721,7 @@ namespace
                                 float const vy = mode == 1 ? jumpSpeed : 0.f;
                                 float const dt = 0.5f * cs / RunSpeed;
                                 float prevFeet = y0;
-                                bool gap = false, done = false;
+                                bool gap = false, done = false, overWater = false;
                                 for (float t = dt; t < 3.f && !done; t += dt)
                                 {
                                     float const dist = RunSpeed * t;
@@ -730,6 +748,8 @@ namespace
                                     if (done)
                                         break;
                                     int const cx = int(std::floor((px - ox) / cs)), cz = int(std::floor((pz - oz) / cs));
+                                    if (waterAt(cx, cz, y0))
+                                        overWater = true;
                                     if (std::isnan(floorAt(cx, cz, y0, StepHeight, true)))
                                         gap = true;
                                     if (std::isnan(top))
@@ -750,7 +770,7 @@ namespace
                                     Link link;
                                     link.a[0] = tx; link.a[1] = y0; link.a[2] = tz;
                                     link.b[0] = px; link.b[1] = land; link.b[2] = pz;
-                                    link.kind = uint8(mode);
+                                    link.kind = uint8(mode == 1 && overWater ? 2 : mode);
                                     // One link per 1.5-yard start and landing bucket (and kind): edges are long.
                                     auto bucket = [](float v) { return uint64(int64(std::floor(v / 1.5f)) & 0xFFF); };
                                     uint64 const key = bucket(tx) | bucket(tz) << 12 | bucket(y0) << 24 | bucket(px) << 36
@@ -949,7 +969,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -962,6 +982,13 @@ int main(int argc, char** argv)
             failed += r.layersFailed ? 1 : 0;
             objectCells += r.objectCells;
             links += int(r.links.size());
+            for (auto const& k : r.links)
+                if (k.kind == 2)
+                {
+                    ++waterLinks;
+                    if (std::getenv("ORION_NAV_WATERLINKS"))
+                        std::printf("water jump from %.1f %.1f %.1f to %.1f %.1f %.1f\n", k.a[2], k.a[0], k.a[1], k.b[2], k.b[0], k.b[1]);
+                }
             if (!r.layers.empty())
             {
                 ++tiles;
@@ -1025,7 +1052,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                (", " + std::to_string(links) + " links") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
+                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };
