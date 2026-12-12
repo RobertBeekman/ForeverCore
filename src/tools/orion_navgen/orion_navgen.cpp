@@ -869,6 +869,9 @@ namespace
             };
 
             std::unordered_map<uint64, bool> seen;
+            // ORION_NAV_LINKDEBUG="x y": for take-off cells within 0.3 yards of that WoW point, what happened to each direction.
+            float dbgX = 0.f, dbgY = 0.f;
+            bool const dbgOn = std::getenv("ORION_NAV_LINKDEBUG") && std::sscanf(std::getenv("ORION_NAV_LINKDEBUG"), "%f %f", &dbgX, &dbgY) == 2;
             for (int z = border; z < h - border; ++z)
                 for (int x = border; x < w - border; ++x)
                 {
@@ -882,12 +885,21 @@ namespace
                         if (submerged(x, z, y0))
                             continue;  // a pool bed: no jumping from under water
                         float const x0 = ox + (x + 0.5f) * cs, z0 = oz + (z + 0.5f) * cs;
+                        bool const dbg = dbgOn && std::fabs(z0 - dbgX) < 0.3f && std::fabs(x0 - dbgY) < 0.3f;
                         for (int d = 0; d < 8; ++d)
                         {
-                            // Only outward: the floor two cells on in this direction isn't ground we'd just walk onto (furniture and
-                            // railing tops don't count: they're jumped over).
-                            if (!std::isnan(floorAt(x + dirs[d][0] * 2, z + dirs[d][1] * 2, y0, StepHeight, true)))
+                            // Only outward: the floor runs out somewhere within a yard on in this direction (furniture tops don't
+                            // count). Not just two cells on: a railing's top a step higher is floor for those cells, and straight
+                            // across a railing then looked like no edge at all, leaving only diagonal jumps over it.
+                            bool edge = false;
+                            for (int k = 2; k <= std::max(2, int(1.f / cs)) && !edge; ++k)
+                                edge = std::isnan(floorAt(x + dirs[d][0] * k, z + dirs[d][1] * k, y0, StepHeight, true));
+                            if (!edge)
+                            {
+                                if (dbg)
+                                    std::printf("linkdebug (%.2f %.2f %.2f) dir %d,%d: not an edge (floor for a yard on)\n", z0, x0, y0, dirs[d][0], dirs[d][1]);
                                 continue;
+                            }
 
                             float const len = std::sqrt(float(dirs[d][0] * dirs[d][0] + dirs[d][1] * dirs[d][1]));
                             float const ux = dirs[d][0] / len, uz = dirs[d][1] / len;
@@ -905,14 +917,22 @@ namespace
                                     float const rx = tx - ux * 1.f, rz = tz - uz * 1.f;
                                     int const bx = int(std::floor((rx - ox) / cs)), bz = int(std::floor((rz - oz) / cs));
                                     if (std::isnan(floorAt(bx, bz, y0, 0.3f, true)))
+                                    {
+                                        if (dbg)
+                                            std::printf("linkdebug (%.2f %.2f) dir %d,%d back %.1f: no yard of floor behind\n", z0, x0, dirs[d][0], dirs[d][1], back);
                                         break;
+                                    }
                                 }
 
                                 if (back > 0.f)
                                 {
                                     int const bx = int(std::floor((tx - ox) / cs)), bz = int(std::floor((tz - oz) / cs));
                                     if (std::isnan(floorAt(bx, bz, y0, 0.3f, true)))
+                                    {
+                                        if (dbg)
+                                            std::printf("linkdebug (%.2f %.2f) dir %d,%d back %.1f: no floor for the run-up\n", z0, x0, dirs[d][0], dirs[d][1], back);
                                         break;  // no floor for that run-up
+                                    }
                                 }
 
                                 float const vy = mode == 1 ? jumpSpeed : 0.f;
@@ -924,7 +944,11 @@ namespace
                                     float const dist = RunSpeed * t;
                                     float const feet = y0 + vy * t - 0.5f * g * t * t;
                                     if (dist > LinkReach + back || feet < y0 - SafeFall)
+                                    {
+                                        if (dbg)
+                                            std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: no landing within reach\n", z0, x0, dirs[d][0], dirs[d][1], mode, back);
                                         break;
+                                    }
                                     float const px = tx + ux * dist, pz = tz + uz * dist;
                                     // The body's centre and both sides.
                                     float top = std::numeric_limits<float>::quiet_NaN();
@@ -959,10 +983,18 @@ namespace
                                     done = true;
                                     bool const falling = feet < prevFeet;
                                     if (!falling || top > prevFeet + 0.05f || top < feet - 0.3f)
+                                    {
+                                        if (dbg)
+                                            std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: arc blocked at (%.2f %.2f) %.1f yd out, feet %.2f top %.2f\n", z0, x0, dirs[d][0], dirs[d][1], mode, back, pz, px, dist, feet, top);
                                         break;
+                                    }
                                     float const land = floorAt(cx, cz, top, 2.f * ch, true);
                                     if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < back + 0.6f)
+                                    {
+                                        if (dbg)
+                                            std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: landing at (%.2f %.2f) refused (land %.2f gap %d dist %.1f)\n", z0, x0, dirs[d][0], dirs[d][1], mode, back, pz, px, land, int(gap), dist);
                                         break;
+                                    }
 
                                     // Timing and lining up are never exact: measured link jumps (Anvilmar railing, run-up and
                                     // close watch) landed 0.2 to 0.6 yards long and 0.4 to 0.5 to the side. A link is kept only
@@ -986,6 +1018,8 @@ namespace
                                             }
                                         if (!safe)
                                         {
+                                            if (dbg)
+                                                std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: unsafe landing zone at (%.2f %.2f %.2f)\n", z0, x0, dirs[d][0], dirs[d][1], mode, back, pz, px, land);
                                             ++out.unsafeLandings;
                                             break;
                                         }
@@ -995,12 +1029,14 @@ namespace
                                     link.a[0] = tx; link.a[1] = y0; link.a[2] = tz;
                                     link.b[0] = px; link.b[1] = land; link.b[2] = pz;
                                     link.kind = uint8(mode == 1 && overWater ? 2 : mode);
-                                    // One link per 1.5-yard start and landing bucket (and kind): edges are long.
+                                    // One link per 1.5-yard start bucket, direction, landing height bucket and kind: edges are long.
                                     auto bucket = [](float v) { return uint64(int64(std::floor(v / 1.5f)) & 0xFFF); };
-                                    uint64 const key = bucket(tx) | bucket(tz) << 12 | bucket(y0) << 24 | bucket(px) << 36
-                                        | bucket(pz) << 48 | uint64(int64(std::floor(land / 1.5f)) & 0x7) << 60 | uint64(mode) << 63;
+                                    uint64 const key = bucket(tx) | bucket(tz) << 12 | bucket(y0) << 24 | uint64(d) << 36
+                                        | uint64(int64(std::floor(land / 1.5f)) & 0xFFF) << 40 | uint64(mode) << 63;
                                     if (seen.emplace(key, true).second)
                                         out.links.push_back(link);
+                                    if (dbg)
+                                        std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: LINK to (%.2f %.2f %.2f)\n", z0, x0, dirs[d][0], dirs[d][1], mode, back, pz, px, land);
                                     settled = true;  // a duplicate of a link already made settles this direction too
                                 }
                             }
