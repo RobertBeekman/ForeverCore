@@ -35,6 +35,10 @@ const layers = [
   { key: "linkJump", name: "Jump", color: [0.95, 0.25, 0.35], alpha: 1, on: true, link: true },
   { key: "linkWater", name: "Jump over water", color: [0.65, 0.85, 1], alpha: 1, on: true, link: true },
   { key: "linkShortcut", name: "Shortcut (hurry only)", color: [0.75, 0.45, 0.95], alpha: 1, on: false, link: true },
+  { key: "routePlanned", name: "Route: planned", color: [1, 0.9, 0.2], alpha: 1, on: true, route: true },
+  { key: "routeWalked", name: "Route: walked", color: [0.1, 0.95, 0.95], alpha: 1, on: true, route: true },
+  { key: "routeRunup", name: "Route: run-up point", color: [1, 0.55, 0.1], alpha: 1, on: true, route: true },
+  { key: "routeTakeoff", name: "Route: take-off", color: [1, 0.2, 0.3], alpha: 1, on: true, route: true },
   { key: 'marker', name: 'Marker', color: [1, 0.2, 0.9], alpha: 1, on: true },
 ];
 
@@ -99,6 +103,28 @@ function arcs(list, jump) {
   }
   return out;
 }
+// A polyline (flat x y z list) as a ribbon lying flat plus one standing up, lifted a little off the floor.
+function ribbon(pts, w, lift) {
+  const out = [];
+  for (let i = 3; i < pts.length; i += 3) {
+    const a = [pts[i - 3], pts[i - 2], pts[i - 1] + lift], b = [pts[i], pts[i + 1], pts[i + 2] + lift];
+    let dx = b[0] - a[0], dy = b[1] - a[1]; const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+    const sx = -dy * w, sy = dx * w;
+    out.push(a[0] - sx, a[1] - sy, a[2], b[0] - sx, b[1] - sy, b[2], b[0] + sx, b[1] + sy, b[2], a[0] - sx, a[1] - sy, a[2], b[0] + sx, b[1] + sy, b[2], a[0] + sx, a[1] + sy, a[2]);
+    out.push(a[0], a[1], a[2] - w, b[0], b[1], b[2] - w, b[0], b[1], b[2] + w, a[0], a[1], a[2] - w, b[0], b[1], b[2] + w, a[0], a[1], a[2] + w);
+  }
+  return out;
+}
+// Small upright posts at points (flat x y z list): run-up points and take-offs.
+function posts(pts, s, t) {
+  const out = [];
+  for (let i = 0; i < pts.length; i += 3) {
+    const x = pts[i], y = pts[i + 1], z = pts[i + 2];
+    const box = [[x - s, y - s, z], [x + s, y - s, z], [x + s, y + s, z], [x - s, y + s, z]];
+    for (let k = 0; k < 4; k++) { const a = box[k], b = box[(k + 1) % 4]; out.push(...a, ...b, b[0], b[1], z + t, ...a, b[0], b[1], z + t, a[0], a[1], z + t); }
+  }
+  return out;
+}
 function marker(m) {
   const [x, y, z] = m, s = 0.35, t = 2.5, out = [];
   const box = [[x - s, y - s, z], [x + s, y - s, z], [x + s, y + s, z], [x - s, y + s, z]];
@@ -108,9 +134,15 @@ function marker(m) {
 
 const panel = document.getElementById('panel');
 for (const L of layers) {
+  if (L.route && !(S.route && S.route.walked.length + S.route.planned.length)) { L.on = false; L.buf = { count: 0 }; continue; }
   let tris = S.tris[L.key] || [];
   if (L.floor) tris = squares(S.floors[L.key] || []);
   if (L.key === 'marker') tris = (S.markers || []).flatMap(marker);
+  const R = S.route || {};
+  if (L.key === 'routePlanned') tris = (R.planned || []).flatMap(p => ribbon(p, 0.08, 0.15));
+  if (L.key === 'routeWalked') tris = ribbon(R.walked || [], 0.05, 0.3);
+  if (L.key === 'routeTakeoff') tris = posts(R.takeoffs || [], 0.12, 1.2);
+  if (L.key === 'routeRunup') tris = posts(R.runups || [], 0.12, 0.9);
   if (L.link) tris = arcs((S.links || {})[L.key] || [], L.key !== 'linkDrop');
   L.buf = buffers(tris);
   if (!L.buf.count) continue;

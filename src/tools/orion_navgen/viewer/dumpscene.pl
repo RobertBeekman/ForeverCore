@@ -68,6 +68,21 @@ $data .= "  title: '$titleJs', center: [$px, $py, $cz], radius: $radius,\n";
 $data .= "  markers: [" . join(",", map { "[" . join(",", @$_) . "]" } @marks) . "],\n";
 $data .= "  tris: {\n" . join(",\n", map { "    $_: [" . nums($tris{$_}) . "]" } sort keys %tris) . "\n  },\n";
 $data .= "  floors: {\n" . join(",\n", map { "    $_: [" . nums($floors{$_}) . "]" } sort keys %floors) . "\n  },\n";
+# DUMPSCENE_TRACE=<file>: Orion's ORION_TRACE (R = a planned route, P x y z kind = its points, T x y z = where we walked).
+my (@routes, @walked, @routePts);
+if (my $trace = $ENV{DUMPSCENE_TRACE}) {
+    open my $fh, "<", $trace or die "$trace: $!";
+    while (<$fh>) {
+        my ($t, @v) = split;
+        next unless defined $t;
+        if ($t eq "R") { push @routes, []; }
+        elsif ($t eq "P" && @routes) { push @{ $routes[-1] }, @v[0 .. 2]; push @routePts, [@v[0 .. 2], $v[3] // 0]; }
+        elsif ($t eq "T") { push @walked, @v[0 .. 2]; }
+    }
+}
+my (@takeoffs, @runups);
+for my $p (@routePts) { push @{ $p->[3] == 1 ? \@takeoffs : $p->[3] == 2 ? \@runups : [] }, @$p[0 .. 2]; }
+$data .= "  route: { planned: [" . join(", ", map { "[" . nums($_) . "]" } @routes) . "], walked: [" . nums(\@walked) . "], takeoffs: [" . nums(\@takeoffs) . "], runups: [" . nums(\@runups) . "] },\n";
 $data .= "  links: {\n" . join(",\n", map { "    $_: [" . nums($links{$_}) . "]" } sort keys %links) . "\n  },\n";
 $data .= "};\n";
 
