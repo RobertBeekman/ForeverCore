@@ -40,6 +40,7 @@
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include <bitset>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <cstdio>
@@ -109,6 +110,8 @@ enum Extract : uint8
 
 // Select data for extract
 int   CONF_extract = EXTRACT_ALL;
+bool  CONF_WaterOnly = false;          // -W 1: write only the exact water (.liq) files, no .map or road files
+std::set<uint32> CONF_MapIds;          // -m 0,1: only these maps (empty: all)
 
 // This option allow limit minimum height to some value (Allow save some memory)
 bool  CONF_allow_height_limit = true;
@@ -182,6 +185,8 @@ void Usage(char const* prg)
         "-p which installed product to open (wow/wowt/wow_beta)\n"\
         "-c use remote casc\n"\
         "-r set remote casc region - standard: eu\n"\
+        "-W 1 write only the exact water files (.liq), no .map or .road files\n"\
+        "-m only these map ids, comma separated (-m 0,1)\n"\
         "Example: %s -f 0 -i \"c:\\games\\game\"\n", prg, prg);
     exit(1);
 }
@@ -269,6 +274,27 @@ void HandleArgs(int argc, char* arg[])
                 // those maps.
                 if (c + 1 < argc && strlen(arg[c + 1]))
                     CONF_RoadListfilePath = arg[c++ + 1];
+                else
+                    Usage(arg[0]);
+                break;
+            case 'W':
+                if (c + 1 < argc)
+                    CONF_WaterOnly = atoi(arg[c++ + 1]) != 0;
+                else
+                    Usage(arg[0]);
+                break;
+            case 'm':
+                if (c + 1 < argc && strlen(arg[c + 1]))
+                {
+                    for (char const* p = arg[++c]; *p; )
+                    {
+                        CONF_MapIds.insert(uint32(strtoul(p, const_cast<char**>(&p), 10)));
+                        if (*p == ',')
+                            ++p;
+                        else if (*p)
+                            Usage(arg[0]);
+                    }
+                }
                 else
                     Usage(arg[0]);
                 break;
@@ -492,8 +518,158 @@ inline static void WriteArray2D(Array2D<T, N> const& data, FILE* f)
     (void)::fwrite(&data[0][0], sizeof(T), N * N, f);
 }
 
+// Orion: exact water per map tile, written next to the .map as .liq. The .map keeps water per square but heights per corner, and
+// overwrites the corner of every square without water; the mesh generator then has to guess. Here each square that has water in the
+// client's MH2O chunk is written with its own four corner heights from its own layer. Layout: "OLIQ", uint32 version 1, uint32 count,
+// then count records of { uint8 col, uint8 row (0..127 in the tile), uint8 kind (1 water, 2 ocean, 3 magma, 4 slime; +0x80 deep
+// ocean), uint8 layer, float height[4] (row/col, row/col+1, row+1/col, row+1/col+1) }. Squares with more than one layer are logged
+// to water-stacked.log in the output folder.
+#pragma pack(push, 1)
+struct ExactLiquidRecord
+{
+    uint8 col, row, kind, layer;
+    float height[4];
+};
+#pragma pack(pop)
+static_assert(sizeof(ExactLiquidRecord) == 20);
+
+static uint8 ExactLiquidKind(uint16 liquidType)
+{
+    auto liquidTypeEntry = LiquidTypes.find(liquidType);
+    if (liquidTypeEntry == LiquidTypes.end())
+        return 1;  // the client resolves an unknown liquid to water
+    switch (liquidTypeEntry->second.SoundBank)
+    {
+        case LIQUID_TYPE_OCEAN: return 2;
+        case LIQUID_TYPE_MAGMA: return 3;
+        case LIQUID_TYPE_SLIME: return 4;
+        default: return 1;
+    }
+}
+
+static bool ExactLiquidVisualOnly(uint16 liquidType)
+{
+    auto liquidTypeEntry = LiquidTypes.find(liquidType);
+    if (liquidTypeEntry == LiquidTypes.end())
+        return false;
+    LiquidMaterialEntry const* material = Trinity::Containers::MapGetValuePtr(LiquidMaterials, liquidTypeEntry->second.MaterialID);
+    return material && material->Flags.HasFlag(LiquidMaterialFlags::VisualOnly);
+}
+
+void WriteExactLiquid(ChunkedFile& adt, std::string const& mapName, std::string const& outputPath, int gx, int gy, bool ignoreDeepWater)
+{
+    std::vector<ExactLiquidRecord> records;
+    FileChunk const* chunk = adt.GetChunk("MH2O");
+    if (chunk)
+    {
+        adt_MH2O const* h2o = chunk->As<adt_MH2O>();
+        for (int32 i = 0; i < ADT_CELLS_PER_GRID; i++)
+        {
+            for (int32 j = 0; j < ADT_CELLS_PER_GRID; j++)
+            {
+                adt_MH2O::adt_LIQUID const& cell = h2o->liquid[i][j];
+                if (!cell.used || !cell.OffsetInstances)
+                    continue;
+
+                adt_liquid_attributes const attrs = h2o->GetLiquidAttributes(i, j);
+                uint32 const layers = cell.used;
+                std::size_t const chunkFirst = records.size();
+                for (uint32 layer = 0; layer < layers; ++layer)
+                {
+                    auto const* h = reinterpret_cast<adt_liquid_instance const*>(reinterpret_cast<uint8 const*>(h2o) + 8 + cell.OffsetInstances
+                        + layer * sizeof(adt_liquid_instance));
+                    uint16 const type = h2o->GetLiquidType(h);
+                    if (ExactLiquidVisualOnly(type))
+                        continue;
+
+                    uint8 const kind = ExactLiquidKind(type);
+                    bool const flat = !h->OffsetVertexData || h2o->GetLiquidVertexFormat(h) == LiquidVertexFormatType::Depth;
+                    int32 const w = h->GetWidth(), hh = h->GetHeight();
+                    auto heightAt = [&](int32 x, int32 y) { return flat ? h->MinHeightLevel : h2o->GetLiquidHeight(h, y * (w + 1) + x); };
+                    uint64 exists = h2o->GetLiquidExistsBitmap(h);
+                    for (int32 y = 0; y < hh; ++y)
+                    {
+                        for (int32 x = 0; x < w; ++x, exists >>= 1)
+                        {
+                            if (!(exists & 1))
+                                continue;
+                            int32 const qx = h->GetOffsetX() + x, qy = h->GetOffsetY() + y;  // square in the chunk
+                            ExactLiquidRecord r;
+                            r.col = uint8(j * ADT_CELL_SIZE + qx);
+                            r.row = uint8(i * ADT_CELL_SIZE + qy);
+                            r.kind = kind;
+                            if (kind == 2 && !ignoreDeepWater && (attrs.Deep >> (qy * 8 + qx) & 1))
+                                r.kind |= 0x80;
+                            r.layer = uint8(layer);
+                            r.height[0] = heightAt(x, y);
+                            r.height[1] = heightAt(x + 1, y);
+                            r.height[2] = heightAt(x, y + 1);
+                            r.height[3] = heightAt(x + 1, y + 1);
+                            records.push_back(r);
+                        }
+                    }
+
+                }
+
+                // Squares of this chunk with water on more than one layer at different heights (0.2 yards or more apart):
+                // two surfaces over one spot (a pool above a pool, water in a cave under a lake). Layers that cover different
+                // squares are just separate pools sharing a chunk and need no attention.
+                if (layers > 1)
+                {
+                    std::map<int, std::pair<float, float>> spread;  // square in the tile -> lowest and highest surface
+                    for (std::size_t k = chunkFirst; k < records.size(); ++k)
+                    {
+                        ExactLiquidRecord const& r = records[k];
+                        float const avg = (r.height[0] + r.height[1] + r.height[2] + r.height[3]) / 4.f;
+                        auto [it, added] = spread.try_emplace(r.row * 128 + r.col, avg, avg);
+                        it->second.first = std::min(it->second.first, avg);
+                        it->second.second = std::max(it->second.second, avg);
+                    }
+
+                    int overlapping = 0;
+                    std::pair<int, std::pair<float, float>> example{};
+                    for (auto const& s : spread)
+                        if (s.second.second - s.second.first >= 0.2f && ++overlapping == 1)
+                            example = s;
+                    if (overlapping)
+                        if (auto log = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen((output_path / "water-stacked.log").string().c_str(), "a")))
+                            fprintf(log.get(), "%s tile %d,%d chunk %d,%d: %d squares with %u layers at different heights, e.g. square %d,%d at %.2f and %.2f\n",
+                                mapName.c_str(), gx, gy, i, j, overlapping, layers, example.first % 128, example.first / 128,
+                                example.second.first, example.second.second);
+                }
+            }
+        }
+    }
+    else if (adt.GetChunk("MCNK"))
+    {
+        // Pre-MH2O water (MCLQ inside each MCNK) is not handled: say so instead of writing a tile without its water.
+        bool legacy = false;
+        for (auto const& [name, c] : adt.chunks)
+            if (name == "MCNK" && c.GetSubChunk("MCLQ"))
+                legacy = true;
+        if (legacy)
+            printf("\n%s tile %d,%d has old-style (MCLQ) water; no exact water written\n", mapName.c_str(), gx, gy);
+    }
+
+    if (records.empty())
+        return;
+
+    std::string liqPath = outputPath;
+    liqPath.replace(liqPath.size() - 4, 4, ".liq");
+    auto out = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(liqPath.c_str(), "wb"));
+    if (!out)
+        return;
+    uint32 const header[3] = { 0x51494C4F /*OLIQ*/, 1, uint32(records.size()) };
+    fwrite(header, sizeof(header), 1, out.get());
+    fwrite(records.data(), sizeof(ExactLiquidRecord), records.size(), out.get());
+}
+
 bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const& outputPath, int gx, int gy, uint32 build, bool ignoreDeepWater)
 {
+    WriteExactLiquid(adt, mapName, outputPath, gx, gy, ignoreDeepWater);
+    if (CONF_WaterOnly)
+        return true;
+
     // Prepare map header
     map_fileheader map{};
     map.mapMagic = MapMagic;
@@ -1134,6 +1310,8 @@ void ExtractMaps(uint32 build)
     std::size_t totalRoadMcnks = 0;
     for (std::size_t z = 0; z < map_ids.size(); ++z)
     {
+        if (!CONF_MapIds.empty() && !CONF_MapIds.contains(map_ids[z].Id))
+            continue;
         printf("Extract %s (" SZFMTD "/" SZFMTD ")                  \n", map_ids[z].Name.c_str(), z + 1, map_ids.size());
         // Per-map road counters; printed at the end of the map loop body.
         std::size_t mapRoadFiles = 0;
@@ -1166,7 +1344,7 @@ void ExtractMaps(uint32 build)
                         // Road-aware mmaps: write parallel .road file alongside
                         // the .map. Best-effort; failure here doesn't fail the
                         // overall extraction. See ROAD_AWARE_PATHFINDING_PLAN.md.
-                        if (tileOk)
+                        if (tileOk && !CONF_WaterOnly)
                         {
                             uint32 mphdFlags = mphd->As<wdt_MPHD>()->flags;
                             Road::AdtTexture::WdtFlags wdtFlags;

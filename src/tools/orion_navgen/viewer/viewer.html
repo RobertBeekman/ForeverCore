@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>orion_navgen scene</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1d2024; color: #e8e6e3; font: 13px system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #panel { position: absolute; top: 10px; left: 10px; background: rgba(20, 22, 26, 0.88); padding: 10px 12px; border-radius: 6px; line-height: 1.7; }
+  #panel label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+  #info { margin-top: 6px; color: #a9a6a1; font-size: 12px; max-width: 260px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel"></div>
+<script src="scene.js"></script>
+<script>
+// Viewer for orion_navgen's ORION_NAV_DUMP output (merged into scene.js by dumpscene.pl).
+// Drag to orbit, right-drag or shift-drag to pan, wheel to zoom. WoW coordinates: x north, y west, z up.
+'use strict';
+const S = window.SCENE;
+const layers = [
+  { key: 'terrain', name: 'Terrain', color: [0.62, 0.55, 0.42], alpha: 1, on: true },
+  { key: 'building', name: 'Buildings', color: [0.55, 0.57, 0.62], alpha: 1, on: true },
+  { key: 'model', name: 'Small models', color: [0.55, 0.38, 0.25], alpha: 1, on: true },
+  { key: 'water', name: 'Water surface', color: [0.25, 0.5, 0.95], alpha: 0.45, on: true },
+  { key: 'magma', name: 'Magma / slime', color: [0.95, 0.35, 0.15], alpha: 0.6, on: true },
+  { key: 'floorGround', name: 'Floor: walk', color: [0.3, 0.85, 0.35], alpha: 1, on: true, floor: true },
+  { key: 'floorObject', name: 'Floor: on furniture', color: [0.95, 0.85, 0.25], alpha: 1, on: true, floor: true },
+  { key: 'floorWater', name: 'Floor: swim', color: [0.2, 0.85, 0.95], alpha: 1, on: true, floor: true },
+  { key: 'floorMagma', name: 'Floor: magma', color: [1, 0.3, 0.3], alpha: 1, on: true, floor: true },
+  { key: 'marker', name: 'Marker', color: [1, 0.2, 0.9], alpha: 1, on: true },
+];
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias: true });
+const vs = `attribute vec3 p; attribute vec3 n; uniform mat4 m; varying float l; varying float z;
+  void main(){ gl_Position = m * vec4(p, 1.0); z = p.z; l = 0.45 + 0.55 * abs(dot(normalize(n), normalize(vec3(0.4, 0.3, 0.85)))); }`;
+const fs = `precision mediump float; uniform vec4 c; uniform float cut; varying float l; varying float z;
+  void main(){ if (z > cut) discard; gl_FragColor = vec4(c.rgb * l, c.a); }`;
+function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+const aP = gl.getAttribLocation(prog, 'p'), aN = gl.getAttribLocation(prog, 'n');
+const uM = gl.getUniformLocation(prog, "m"), uC = gl.getUniformLocation(prog, "c"), uCut = gl.getUniformLocation(prog, "cut");
+
+const [cx, cy, cz] = S.center;
+// Triangles (9 numbers each, WoW x y z) to position and normal buffers, centred on the scene's point.
+function buffers(tris) {
+  const n = tris.length / 9, pos = new Float32Array(n * 9), nor = new Float32Array(n * 9);
+  for (let t = 0; t < n; t++) {
+    const o = t * 9;
+    for (let k = 0; k < 3; k++) { pos[o + k * 3] = tris[o + k * 3] - cx; pos[o + k * 3 + 1] = tris[o + k * 3 + 1] - cy; pos[o + k * 3 + 2] = tris[o + k * 3 + 2] - cz; }
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    for (let k = 0; k < 3; k++) { nor[o + k * 3] = nx; nor[o + k * 3 + 1] = ny; nor[o + k * 3 + 2] = nz; }
+  }
+  const pb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+  const nb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, nor, gl.STATIC_DRAW);
+  return { pb, nb, count: n * 3 };
+}
+// Floor cells (x y z size) to small flat squares just above the floor.
+function squares(cells) {
+  const out = [];
+  for (let i = 0; i < cells.length; i += 4) {
+    const x = cells[i], y = cells[i + 1], z = cells[i + 2] + 0.03, h = cells[i + 3] * 0.45;
+    out.push(x - h, y - h, z, x + h, y - h, z, x + h, y + h, z, x - h, y - h, z, x + h, y + h, z, x - h, y + h, z);
+  }
+  return out;
+}
+function marker(m) {
+  const [x, y, z] = m, s = 0.35, t = 2.5, out = [];
+  const box = [[x - s, y - s, z], [x + s, y - s, z], [x + s, y + s, z], [x - s, y + s, z]];
+  for (let k = 0; k < 4; k++) { const a = box[k], b = box[(k + 1) % 4]; out.push(...a, ...b, b[0], b[1], z + t, ...a, b[0], b[1], z + t, a[0], a[1], z + t); }
+  return out;
+}
+
+const panel = document.getElementById('panel');
+for (const L of layers) {
+  let tris = S.tris[L.key] || [];
+  if (L.floor) tris = squares(S.floors[L.key] || []);
+  if (L.key === 'marker') tris = (S.markers || []).flatMap(marker);
+  L.buf = buffers(tris);
+  if (!L.buf.count) continue;
+  const lab = document.createElement('label');
+  const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = L.on;
+  cb.onchange = () => { L.on = cb.checked; draw(); };
+  const sw = document.createElement('span'); sw.className = 'swatch';
+  sw.style.background = `rgb(${L.color.map(c => c * 255 | 0)})`;
+  lab.append(cb, sw, `${L.name} (${L.floor ? L.buf.count / 6 + ' cells' : L.buf.count / 3 + ' tris'})`);
+  panel.append(lab);
+}
+// Height cut: hides everything above it, to look into caves and buildings.
+let cut = 1e9;
+const cutRow = document.createElement("label");
+const cutBox = document.createElement("input"); cutBox.type = "range"; cutBox.min = -60; cutBox.max = 60; cutBox.step = 0.5; cutBox.value = 60;
+const cutText = document.createElement("span"); cutText.textContent = "Cut: off";
+cutBox.oninput = () => { const v = +cutBox.value; cut = v >= 60 ? 1e9 : v; cutText.textContent = v >= 60 ? "Cut: off" : `Cut at z ${(cz + v).toFixed(1)}`; draw(); };
+cutRow.append(cutBox, cutText);
+panel.append(cutRow);
+const info = document.createElement("div"); info.id = "info";
+info.textContent = `${S.title} — centre ${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)}. Drag: orbit, right-drag: pan, wheel: zoom.`;
+panel.append(info);
+
+// Orbit camera around a target, z up.
+let yaw = S.view ? S.view[0] : -2.4, pitch = S.view ? S.view[1] : 0.6, dist = S.view ? S.view[2] : S.radius * 1.4;
+let target = [0, 0, 0];
+function matrix() {
+  const w = canvas.width, h = canvas.height, f = 1 / Math.tan(0.5 * 0.9), near = 0.2, far = 4000;
+  const ex = target[0] + dist * Math.cos(pitch) * Math.cos(yaw), ey = target[1] + dist * Math.cos(pitch) * Math.sin(yaw), ez = target[2] + dist * Math.sin(pitch);
+  let zx = ex - target[0], zy = ey - target[1], zz = ez - target[2]; let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;
+  let xx = -zy, xy = zx, xz = 0; l = Math.hypot(xx, xy) || 1; xx /= l; xy /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  const view = [xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+    -(xx * ex + xy * ey + xz * ez), -(yx * ex + yy * ey + yz * ez), -(zx * ex + zy * ey + zz * ez), 1];
+  const a = w / h, proj = [f / a, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
+  const m = new Array(16);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += proj[k * 4 + j] * view[i * 4 + k]; m[i * 4 + j] = s; }
+  return { m, right: [xx, xy, xz], up: [yx, yy, yz] };
+}
+function draw() {
+  canvas.width = innerWidth * devicePixelRatio; canvas.height = innerHeight * devicePixelRatio;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.11, 0.125, 0.14, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.uniformMatrix4fv(uM, false, matrix().m);
+  gl.uniform1f(uCut, cut);
+  for (const pass of [false, true]) // opaque first, then the see-through water
+    for (const L of layers) {
+      if (!L.on || !L.buf.count || (L.alpha < 1) !== pass) continue;
+      gl.depthMask(!pass);
+      gl.bindBuffer(gl.ARRAY_BUFFER, L.buf.pb); gl.enableVertexAttribArray(aP); gl.vertexAttribPointer(aP, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, L.buf.nb); gl.enableVertexAttribArray(aN); gl.vertexAttribPointer(aN, 3, gl.FLOAT, false, 0, 0);
+      gl.uniform4f(uC, ...L.color, L.alpha);
+      gl.drawArrays(gl.TRIANGLES, 0, L.buf.count);
+    }
+  gl.depthMask(true);
+}
+let drag = null;
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.onmousedown = e => { drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey }; };
+onmouseup = () => { drag = null; };
+onmousemove = e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) { const { right, up } = matrix(), s = dist * 0.0015; for (let k = 0; k < 3; k++) target[k] += -dx * s * right[k] + dy * s * up[k]; }
+  else { yaw -= dx * 0.008; pitch = Math.max(-1.5, Math.min(1.55, pitch + dy * 0.008)); }
+  draw();
+};
+canvas.onwheel = e => { e.preventDefault(); dist = Math.max(2, dist * Math.exp(e.deltaY * 0.001)); draw(); };
+onresize = draw;
+draw();
+</script>
+</body>
+</html>

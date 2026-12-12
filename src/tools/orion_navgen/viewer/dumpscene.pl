@@ -1,0 +1,67 @@
+# Merges orion_navgen's ORION_NAV_DUMP files (base.g.*.txt and base.f.*.txt) into scene.js for viewer.html.
+# Usage: perl dumpscene.pl <base> <out scene.js or page.html> <x> <y> <radius> [title] [marker x,y,z;...]
+use strict;
+use warnings;
+
+my ($base, $out, $px, $py, $radius, $title, $markers) = @ARGV;
+die "usage: perl dumpscene.pl <base> <scene.js> <x> <y> <radius> [title] [markers]\n" unless defined $radius;
+$title //= 'orion_navgen';
+(my $titleJs = $title) =~ s/(['\\])/\\$1/g;
+
+my %tris = map { $_ => [] } qw(terrain building model water magma);
+my %floors = map { $_ => [] } qw(floorGround floorObject floorWater floorMagma);
+my %seen;   # geometry is dumped once per map tile and overlaps at the edges
+my @zs;
+
+for my $file (glob("$base.g.*.txt")) {
+    open my $fh, '<', $file or die "$file: $!";
+    while (<$fh>) {
+        my ($kind, $tag, @v) = split;
+        next unless @v == 9;
+        next if $seen{"$kind @v"}++;
+        my $list = $kind eq 'W' ? ($tag == 8 ? 'magma' : 'water')
+                 : $tag == 0 ? 'terrain' : ($tag & 3) == 2 ? 'model' : 'building';
+        push @{ $tris{$list} }, @v;
+        push @zs, $v[2] if $list eq 'terrain';
+    }
+}
+
+for my $file (glob("$base.f.*.txt")) {
+    open my $fh, '<', $file or die "$file: $!";
+    while (<$fh>) {
+        my (undef, $x, $y, $z, $code, $size) = split;
+        my $c = $code - 1;
+        my $kind = $c & 3;
+        my $list = $kind == 1 ? 'floorWater' : $kind == 2 ? 'floorMagma' : ($c & 32) ? 'floorObject' : 'floorGround';
+        push @{ $floors{$list} }, $x, $y, $z, $size;
+    }
+}
+
+@zs = sort { $a <=> $b } @zs;
+my $cz = @zs ? $zs[int(@zs / 2)] : 0;
+my @marks = map { [ split /,/ ] } grep { length } split /;/, ($markers // '');
+$cz = $marks[0][2] if @marks;  # centre on the first marker's height (a cave under a mountain)
+
+sub nums { join ',', map { sprintf('%.2f', $_) + 0 } @{ $_[0] } }
+
+my $data = "window.SCENE = {\n";
+$data .= "  title: '$titleJs', center: [$px, $py, $cz], radius: $radius,\n";
+$data .= "  markers: [" . join(",", map { "[" . join(",", @$_) . "]" } @marks) . "],\n";
+$data .= "  tris: {\n" . join(",\n", map { "    $_: [" . nums($tris{$_}) . "]" } sort keys %tris) . "\n  },\n";
+$data .= "  floors: {\n" . join(",\n", map { "    $_: [" . nums($floors{$_}) . "]" } sort keys %floors) . "\n  },\n";
+$data .= "};\n";
+
+# A .html output gets the viewer with the scene inside it (one file to open anywhere); otherwise just the scene.js.
+if ($out =~ /\.html$/i) {
+    (my $dir = __FILE__) =~ s{[^/\\\\]*$}{};
+    open my $vh, "<", "${dir}viewer.html" or die "viewer.html: $!";
+    local $/; my $page = <$vh>; close $vh;
+    $page =~ s{<script src="scene.js"></script>}{<script>\n$data</script>};
+    $data = $page;
+}
+open my $js, ">", $out or die "$out: $!";
+print $js $data;
+close $js;
+printf "%s: %d terrain, %d building, %d model, %d water tris; %d floor cells\n", $out,
+    map({ scalar(@{ $tris{$_} }) / 9 } qw(terrain building model water)),
+    (scalar(@{ $floors{floorGround} }) + scalar(@{ $floors{floorObject} }) + scalar(@{ $floors{floorWater} }) + scalar(@{ $floors{floorMagma} })) / 4;

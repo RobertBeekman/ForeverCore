@@ -27,7 +27,10 @@
 #include <DetourTileCacheBuilder.h>
 #include <Recast.h>
 #include <zlib.h>
+#include "Memory.h"
+#include "StringFormat.h"
 #include <atomic>
+#include <filesystem>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -35,7 +38,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -60,6 +62,9 @@ namespace
     constexpr float StepHeight = 0.94f;
     constexpr float BodyRadius = 0.3055f;
     constexpr float MinBodyHeight = 1.0f;                 // the smallest playable body (gnome 1.056) fits
+    constexpr float SwimDepth = 1.3f;                     // water this deep is swum, shallower waded (a dwarf floats with feet 1.3
+                                                          // below the surface; other races still to measure)
+    constexpr float BankRise = 5.f;                       // how far terrain can rise above water within one 4-yard water square
     constexpr float LinkReach = 8.0f;                     // jump and drop links reach this far from the edge (a running jump
                                                           // down 2 yards lands about 7 yards out)
     constexpr float Margin = LinkReach + 1.5f;            // geometry gathered beyond a tile's edge
@@ -238,16 +243,97 @@ namespace
         }
     }
 
+    // Where the exact water files (.liq, from mapextractor -W 1) are: <input>/orion-water/maps. Set in main.
+    std::string WaterDir;
+
+    // Adds the exact water of a map tile and its 8 neighbours to the mesh: each water square from the client's map files with its
+    // own four corner heights, every layer (a chunk can hold separate pools at different heights). Deep ocean is left out, as the
+    // server's generator does. Returns false when the water files are missing.
+    bool LoadExactWater(uint32 mapId, uint32 tileX, uint32 tileY, MMAP::MeshData& mesh)
+    {
+        constexpr float Part = GridSize / 128.f;
+        bool any = false;
+        for (int nx = int(tileX) - 1; nx <= int(tileX) + 1; ++nx)
+            for (int ny = int(tileY) - 1; ny <= int(tileY) + 1; ++ny)
+            {
+                std::string const path = Trinity::StringFormat("{}/{:04}_{:02}_{:02}.liq", WaterDir, mapId, nx, ny);
+                auto file = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(path.c_str(), "rb"));
+                if (!file)
+                    continue;
+                uint32 header[3];
+                if (fread(header, sizeof(header), 1, file.get()) != 1 || header[0] != 0x51494C4F || header[1] != 1)
+                    continue;
+                any = true;
+                float const xoffset = (float(nx) - 32) * GridSize, yoffset = (float(ny) - 32) * GridSize;
+                for (uint32 n = 0; n < header[2]; ++n)
+                {
+                    uint8 head[4];
+                    float h[4];
+                    if (fread(head, 4, 1, file.get()) != 1 || fread(h, sizeof(h), 1, file.get()) != 1)
+                        break;
+                    uint8 const kind = head[2] & 0x7F;
+                    if (head[2] & 0x80)
+                        continue;  // deep ocean
+                    int const col = head[0], row = head[1];
+                    int const base = int(mesh.liquidVerts.size() / 3);
+                    int const corner[4][2] = { { row, col }, { row, col + 1 }, { row + 1, col }, { row + 1, col + 1 } };
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        mesh.liquidVerts.push_back(-(yoffset + corner[k][1] * Part));
+                        mesh.liquidVerts.push_back(h[k]);
+                        mesh.liquidVerts.push_back(-(xoffset + corner[k][0] * Part));
+                    }
+
+                    int const tris[6] = { base, base + 2, base + 1, base + 1, base + 2, base + 3 };
+                    mesh.liquidTris.insert(mesh.liquidTris.end(), tris, tris + 6);
+                    uint8 const type = kind >= 3 ? NAV_AREA_MAGMA_SLIME : NAV_AREA_WATER;
+                    mesh.liquidType.push_back(type);
+                    mesh.liquidType.push_back(type);
+                }
+            }
+
+        return any;
+    }
+
     std::unique_ptr<Geometry> LoadGeometry(MMAP::TerrainBuilder& terrain, uint32 mapId, uint32 tileX, uint32 tileY)
     {
         auto g = std::make_unique<Geometry>();
         std::unique_ptr<VMAP::VMapManager> vmgr = CreateVMapManager(mapId);
         terrain.loadMap(mapId, tileX, tileY, g->mesh, vmgr.get());
         terrain.loadVMap(mapId, tileX, tileY, g->mesh, vmgr.get());
+        LoadExactWater(mapId, tileX, tileY, g->mesh);
         if (g->mesh.solidVerts.empty() && g->mesh.liquidVerts.empty())
             return nullptr;
 
         g->mesh.solidTriOrion.resize(g->mesh.solidTris.size() / 3, 0);
+        // ORION_NAV_DUMP: the input geometry near the point, for the 3D viewer: T <tag> and W lines with three corners each in WoW
+        // coordinates (tag 0 terrain, 1 building, 5 indoor building, 2 small model).
+        if (char const* dump = std::getenv("ORION_NAV_DUMP"))
+        {
+            float px, py, pr;
+            char base[512];
+            if (std::sscanf(dump, "%f %f %f %511s", &px, &py, &pr, base) == 4)
+            {
+                std::string text;
+                auto add = [&](char const* kind, int tag, std::vector<float> const& verts, int const* tri)
+                {
+                    float const* v[3] = { &verts[tri[0] * 3], &verts[tri[1] * 3], &verts[tri[2] * 3] };
+                    float const cx = (v[0][2] + v[1][2] + v[2][2]) / 3, cy = (v[0][0] + v[1][0] + v[2][0]) / 3;
+                    if ((cx - px) * (cx - px) + (cy - py) * (cy - py) > pr * pr)
+                        return;
+                    text += Trinity::StringFormat("{} {} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f}\n", kind, tag,
+                        v[0][2], v[0][0], v[0][1], v[1][2], v[1][0], v[1][1], v[2][2], v[2][0], v[2][1]);
+                };
+                for (std::size_t t = 0; t < g->mesh.solidTris.size() / 3; ++t)
+                    add("T", g->mesh.solidTriOrion[t], g->mesh.solidVerts, &g->mesh.solidTris[t * 3]);
+                for (std::size_t t = 0; t < g->mesh.liquidTris.size() / 3; ++t)
+                    add("W", g->mesh.liquidType[t], g->mesh.liquidVerts, &g->mesh.liquidTris[t * 3]);
+                if (!text.empty())
+                    if (auto f = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(Trinity::StringFormat("{}.g.{}_{}.txt", base, tileX, tileY).c_str(), "w")))
+                        fputs(text.c_str(), f.get());
+            }
+        }
+
         g->originX = (32 - int(tileY)) * GridSize - GridSize;
         g->originZ = (32 - int(tileX)) * GridSize - GridSize;
 
@@ -348,6 +434,7 @@ namespace
         // This tile's solid triangles, with walkable ones marked by slope and indoor.
         std::vector<int> tris;
         std::vector<int> ceilingTris;                          // terrain and buildings only
+        std::vector<int> terrainTris;                          // the ground of the map alone (not buildings or models)
         std::vector<uint8> ceilingAreas;                       // 2 for an indoor building group, 1 otherwise
         std::vector<int> objectTris;                           // walkable tops of small models
         std::vector<uint8> areas;
@@ -373,6 +460,8 @@ namespace
             }
             tris.insert(tris.end(), tri, tri + 3);
             areas.push_back(walkable ? Code(KindGround, 0, false) : RC_NULL_AREA);
+            if (tag == 0)
+                terrainTris.insert(terrainTris.end(), tri, tri + 3);
             if ((tag & 3) != 2)
             {
                 ceilingTris.insert(ceilingTris.end(), tri, tri + 3);
@@ -443,7 +532,10 @@ namespace
             }
         }
 
-        // Liquid surfaces, rasterized after the filters as the server's generator does: you swim on them.
+        // Liquid surfaces, rasterized after the filters as the server's generator does: you swim on them. The water is exact (from
+        // the client's map files, see LoadExactWater), but a water square is 4 yards wide: at a shore the bank rises out of it, and
+        // the surface runs on under the ground there. So water is kept only where the terrain is below its surface, and only
+        // where it is deep enough to swim; the bed under swimmable water is no floor to walk on.
         if (!g.liquidBuckets[idx].empty())
         {
             std::vector<int> ltris;
@@ -458,9 +550,59 @@ namespace
                 lareas.push_back(Code(kind, 3, false));
             }
 
-            if (!ltris.empty())
+            rcHeightfield* liquid = ltris.empty() ? nullptr : rcAllocHeightfield();
+            rcHeightfield* terrainField = liquid ? rcAllocHeightfield() : nullptr;
+            if (liquid && terrainField && rcCreateHeightfield(&ctx, *liquid, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cs, ch)
+                && rcCreateHeightfield(&ctx, *terrainField, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cs, ch))
+            {
                 rcRasterizeTriangles(&ctx, mesh.liquidVerts.data(), int(mesh.liquidVerts.size() / 3), ltris.data(), lareas.data(),
-                    int(ltris.size() / 3), *solid, climb);
+                    int(ltris.size() / 3), *liquid, climb);
+                if (!terrainTris.empty())
+                {
+                    std::vector<uint8> ones(terrainTris.size() / 3, 1);
+                    rcRasterizeTriangles(&ctx, mesh.solidVerts.data(), nv, terrainTris.data(), ones.data(), int(terrainTris.size() / 3),
+                        *terrainField, climb);
+                }
+
+                int const bank = int(std::ceil(BankRise / ch));
+                int const swim = int(std::ceil(SwimDepth / ch));
+                for (int col = 0; col < cfg.width * cfg.height; ++col)
+                    for (rcSpan const* l = liquid->spans[col]; l; l = l->next)
+                    {
+                        // Land: the terrain's surface is at or above the water's, by no more than a bank can rise in a square
+                        // (a pool in a cave has its mountain far higher above it).
+                        bool land = false;
+                        for (rcSpan const* s = terrainField->spans[col]; s && !land; s = s->next)
+                            land = s->smax >= l->smax && int(s->smax) <= int(l->smax) + bank;
+
+                        int ground = -1;  // the highest solid surface under the water
+                        for (rcSpan const* s = solid->spans[col]; s; s = s->next)
+                            if (s->smax < l->smax && int(s->smax) > ground)
+                                ground = int(s->smax);
+
+                        bool const deep = ground < 0 || int(l->smax) - ground >= swim;
+                        if (char const* probe = std::getenv("ORION_NAV_PROBE"))
+                        {
+                            float px = 0, py = 0;
+                            bool const ok = std::sscanf(probe, "%f %f", &px, &py) == 2;
+                            int const pix = int((py - cfg.bmin[0]) / cs), piz = int((px - cfg.bmin[2]) / cs);
+                            if (ok && pix >= border && piz >= border && pix < cfg.width - border && piz < cfg.height - border && col == pix + piz * cfg.width)
+                                std::printf("probe liquid %.2f ground %.2f land %d deep %d\n", cfg.bmin[1] + l->smax * ch,
+                                    ground < 0 ? -9999.f : cfg.bmin[1] + ground * ch, int(land), int(deep));
+                        }
+
+                        if (land || !deep)
+                            continue;  // dry, or shallow enough to wade: the ground under it is the floor
+
+                        for (rcSpan* s = solid->spans[col]; s; s = s->next)
+                            if (s->smax < l->smax)
+                                s->area = RC_NULL_AREA;  // under swimmable water
+                        rcAddSpan(&ctx, *solid, col % cfg.width, col / cfg.width, l->smin, l->smax, l->area, climb);
+                    }
+            }
+
+            rcFreeHeightField(liquid);
+            rcFreeHeightField(terrainField);
         }
 
         if (!rcBuildCompactHeightfield(&ctx, minHeight, climb, *solid, *chf) || !rcErodeWalkableArea(&ctx, radius, *chf))
@@ -605,6 +747,34 @@ namespace
             }
         }
 
+        // ORION_NAV_DUMP="x y radius base" (WoW coordinates): write the final floors near that point, with their area codes, to
+        // base.f.<tile>.txt for the 3D viewer (tools/orion_navgen/viewer).
+        if (char const* dump = std::getenv("ORION_NAV_DUMP"))
+        {
+            float px, py, pr;
+            char base[512];
+            if (std::sscanf(dump, "%f %f %f %511s", &px, &py, &pr, base) == 4)
+            {
+                std::string text;
+                for (int iz = border; iz < cfg.height - border; ++iz)
+                    for (int ix = border; ix < cfg.width - border; ++ix)
+                    {
+                        float const wx = cfg.bmin[2] + (iz + 0.5f) * cs, wy = cfg.bmin[0] + (ix + 0.5f) * cs;
+                        if ((wx - px) * (wx - px) + (wy - py) * (wy - py) > pr * pr)
+                            continue;
+                        rcCompactCell const& cell = chf->cells[ix + iz * chf->width];
+                        for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                            if (chf->areas[i] != RC_NULL_AREA)
+                                text += Trinity::StringFormat("F {:.2f} {:.2f} {:.2f} {} {:.3f}\n", wx, wy, cfg.bmin[1] + chf->spans[i].y * ch,
+                                    unsigned(chf->areas[i]), cs);
+                    }
+
+                if (!text.empty())
+                    if (auto f = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(Trinity::StringFormat("{}.f.{}_{}_{}_{}.txt", base, tileX, tileZ, dx, dz).c_str(), "w")))
+                        fputs(text.c_str(), f.get());
+            }
+        }
+
         // Jump and drop links: from every walkable edge cell, in 8 directions, a walk-off and a running jump are simulated with
         // the client's measured movement (run 7 yd/s, jump peak 1.64, 0.825 s in the air on flat ground). An arc that clears
         // everything solid with the body's height and lands on walkable ground (not furniture, not water) becomes a link: a drop
@@ -615,6 +785,24 @@ namespace
             int const w = chf->width, h = chf->height;
             float const ox = chf->bmin[0], oy = chf->bmin[1], oz = chf->bmin[2];
             int const dirs[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
+
+            // Whether ground at height fy lies under water (a water surface up to 2.5 yards above it): a lake or pool bed, where
+            // a jump would neither start nor land.
+            auto submerged = [&](int cx, int cz, float fy) -> bool
+            {
+                if (cx < 0 || cz < 0 || cx >= w || cz >= h)
+                    return false;
+                rcCompactCell const& c = chf->cells[cx + cz * w];
+                for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                {
+                    uint8 const a = chf->areas[i];
+                    float const wy = oy + chf->spans[i].y * ch;
+                    if (a != RC_NULL_AREA && ((a - 1) & 3) == KindWater && wy > fy + 0.05f && wy <= fy + 2.5f)
+                        return true;
+                }
+
+                return false;
+            };
 
             // The walkable floor in a column within 'tol' of y, or NaN.
             auto floorAt = [&](int cx, int cz, float y, float tol, bool landing) -> float
@@ -630,7 +818,7 @@ namespace
                     if (landing && (((a - 1) & 3) != KindGround || ((a - 1) & 32)))
                         continue;
                     float const fy = oy + chf->spans[i].y * ch;
-                    if (std::fabs(fy - y) <= tol)
+                    if (std::fabs(fy - y) <= tol && !(landing && submerged(cx, cz, fy)))
                         return fy;
                 }
 
@@ -684,6 +872,8 @@ namespace
                         if (a == RC_NULL_AREA || ((a - 1) & 3) != KindGround || ((a - 1) & 32))
                             continue;
                         float const y0 = oy + chf->spans[i].y * ch;
+                        if (submerged(x, z, y0))
+                            continue;  // a pool bed: no jumping from under water
                         float const x0 = ox + (x + 0.5f) * cs, z0 = oz + (z + 0.5f) * cs;
                         for (int d = 0; d < 8; ++d)
                         {
@@ -916,7 +1106,15 @@ int main(int argc, char** argv)
         return 3;
     }
 
-    MMAP::TerrainBuilder terrain(input, false);
+    // Water comes from the exact water files, not the server's .map files (which keep it per square but heights per corner).
+    WaterDir = input + "/orion-water/maps";
+    if (!std::filesystem::exists(WaterDir))
+    {
+        std::fprintf(stderr, "no exact water in %s: run mapextractor -e 1 -W 1 -o <input>/orion-water first\n", WaterDir.c_str());
+        return 4;
+    }
+
+    MMAP::TerrainBuilder terrain(input, true);
     std::printf("map %u, %zu map tiles, %u threads\n", mapId, grids.size(), threads);
     auto start = std::chrono::steady_clock::now();
 
