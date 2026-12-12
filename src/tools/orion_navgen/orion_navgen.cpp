@@ -73,6 +73,8 @@ namespace
     constexpr float JumpAirtime = 0.825f;                 // and lands after 0.825 s on flat ground
     constexpr float RunSpeed = 7.0f;                      // run speed, yards per second
     constexpr float SafeFall = 14.5f;                     // falls shorter than this do no damage (server fall code)
+    constexpr float WaterFall = 40.f;                     // falls into deep water do no damage: drops into it are kept up to this
+    constexpr float WaterReach = 14.f;                    // and may carry this far forward (a 27-yard fall at run speed: 12 yards)
     constexpr float LinkBodyHeight = 1.8f;                // the body an arc must clear: dwarves to night elves on foot
 
     constexpr uint32 Magic = 0x564E414F;                  // "ONAV"
@@ -80,7 +82,8 @@ namespace
 
     // Area codes in the layers: 1 + kind + 4 * band + 16 * indoor + 32 * on an object (1..63). The tile cache never puts two
     // codes in one region, so every polygon has one band and one of each tag; Orion decodes them into flags.
-    enum Kind : uint8 { KindGround = 0, KindWater = 1, KindMagma = 2 };
+    // KindDive: the bed of deep water under rock (an underwater passage), swum along under water.
+    enum Kind : uint8 { KindGround = 0, KindWater = 1, KindMagma = 2, KindDive = 3 };
     uint8 Code(int kind, int band, bool indoor, bool onObject = false)
     {
         return uint8(1 + kind + 4 * band + (indoor ? 16 : 0) + (onObject ? 32 : 0));
@@ -361,6 +364,8 @@ namespace
     // over water (a stream or puddle: routes take these rather than wading or swimming).
     // Link kind: 0 walk off, 1 jump, 2 jump over water; LinkShortcut is or'ed in when walking is about as short (hurry only).
     constexpr uint8 LinkShortcut = 4;
+    // Link kind 3: a dive, both ways, between the swim layer of open water and the underwater layer of a passage beside it.
+    constexpr uint8 LinkDive = 3;
     // Or'ed into a walk-off when jumping from the same spot also lands safely at the same height: the bot may jump there now
     // and then for fun, the route unchanged.
     constexpr uint8 LinkPlayJump = 8;
@@ -604,10 +609,29 @@ namespace
                         if (land || !deep)
                             continue;  // dry, or shallow enough to wade: the ground under it is the floor
 
+                        // Rock between the bed and the surface (an underwater passage, or an overhang): the bed under it is
+                        // swum along under water (KindDive) when the body fits; the surface there is out of reach.
+                        int ceil = RC_SPAN_MAX_HEIGHT;
+                        int rockTop = -1;
+                        for (rcSpan const* s = solid->spans[col]; s; s = s->next)
+                        {
+                            if (int(s->smin) > ground && int(s->smin) < ceil)
+                                ceil = int(s->smin);
+                            if (int(s->smax) > rockTop && s->smin > ground)
+                                rockTop = int(s->smax);
+                        }
+                        bool const covered = ceil < int(l->smax);
                         for (rcSpan* s = solid->spans[col]; s; s = s->next)
                             if (s->smax < l->smax)
-                                s->area = RC_NULL_AREA;  // under swimmable water
-                        rcAddSpan(&ctx, *solid, col % cfg.width, col / cfg.width, l->smin, l->smax, l->area, climb);
+                                s->area = covered && int(s->smax) == ground && ceil - ground >= minHeight
+                                    ? Code(KindDive, 3, false)
+                                    : RC_NULL_AREA;  // under swimmable water
+
+                        // The swim layer, at a swimmer's feet: a floating dwarf's feet are SwimDepth under the surface, where
+                        // wading ground ends, so it joins the shore. Under rock only where the water rises above the rock.
+                        int const feet = int(l->smax) - swim;
+                        if (!covered || rockTop + minHeight <= feet)
+                            rcAddSpan(&ctx, *solid, col % cfg.width, col / cfg.width, uint16(std::max(0, feet - 1)), uint16(feet), l->area, climb);
                     }
             }
 
@@ -825,7 +849,8 @@ namespace
                     uint8 const a = chf->areas[i];
                     if (a == RC_NULL_AREA)
                         continue;
-                    if (landing && (((a - 1) & 3) != KindGround || ((a - 1) & 32)))
+                    // Landings: ground, or the swim layer of deep water (falling into it does no damage).
+                    if (landing && ((((a - 1) & 3) != KindGround && ((a - 1) & 3) != KindWater) || ((a - 1) & 32)))
                         continue;
                     float const fy = oy + chf->spans[i].y * ch;
                     if (std::fabs(fy - y) <= tol && !(landing && submerged(cx, cz, fy)))
@@ -887,6 +912,22 @@ namespace
                         float const y0 = oy + chf->spans[i].y * ch;
                         if (submerged(x, z, y0))
                             continue;  // a pool bed: no jumping from under water
+                        // Wading ground level with the swim layer beside it (a pool's edge): there we swim, and a jump from the
+                        // water is a weak hop (measured: 1.3 yards short of the plan). Out of the water is by wading.
+                        bool wading = false;
+                        int const wr = std::max(1, int(1.f / cs));  // within a yard
+                        for (int dz = -wr; dz <= wr && !wading; ++dz)
+                            for (int dx = -wr; dx <= wr && !wading; ++dx)
+                            {
+                                if (x + dx < 0 || z + dz < 0 || x + dx >= w || z + dz >= h)
+                                    continue;
+                                rcCompactCell const& nc = chf->cells[(x + dx) + (z + dz) * w];
+                                for (int j = int(nc.index), m = int(nc.index + nc.count); j < m && !wading; ++j)
+                                    wading = chf->areas[j] != RC_NULL_AREA && ((chf->areas[j] - 1) & 3) == KindWater
+                                        && std::fabs(oy + chf->spans[j].y * ch - y0) < 0.6f;
+                            }
+                        if (wading)
+                            continue;
                         float const x0 = ox + (x + 0.5f) * cs, z0 = oz + (z + 0.5f) * cs;
                         bool const dbg = dbgOn && std::fabs(z0 - dbgX) < 0.3f && std::fabs(x0 - dbgY) < 0.3f;
                         for (int d = 0; d < 8; ++d)
@@ -952,7 +993,9 @@ namespace
                                 {
                                     float const dist = RunSpeed * t;
                                     float const feet = mode == 1 ? y0 + vy * t - 0.5f * g * t * t : baseY - 0.5f * g * (t - t0) * (t - t0);
-                                    if (dist > LinkReach + back || feet < y0 - SafeFall)
+                                    // Beyond LinkReach, or past a safe fall, only a landing in deep water counts (checked at the
+                                    // landing): a long fall into water carries further forward.
+                                    if (dist > WaterReach + back || feet < y0 - WaterFall)
                                     {
                                         if (dbg)
                                             std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: no landing within reach\n", z0, x0, dirs[d][0], dirs[d][1], mode, back);
@@ -1007,7 +1050,16 @@ namespace
                                         break;
                                     }
                                     float const land = floorAt(cx, cz, top, 2.f * ch, true);
-                                    if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < back + 0.6f)
+                                    bool intoWater = false;  // the landing is the swim layer of deep water
+                                    if (!std::isnan(land) && cx >= 0 && cz >= 0 && cx < w && cz < h)
+                                    {
+                                        rcCompactCell const& lc = chf->cells[cx + cz * w];
+                                        for (int li = int(lc.index), ln = int(lc.index + lc.count); li < ln; ++li)
+                                            intoWater = intoWater || (chf->areas[li] != RC_NULL_AREA && ((chf->areas[li] - 1) & 3) == KindWater
+                                                && std::fabs(oy + chf->spans[li].y * ch - land) < 0.05f);
+                                    }
+                                    if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < back + 0.6f
+                                        || ((y0 - land > SafeFall || dist > LinkReach + back) && !intoWater))
                                     {
                                         if (dbg)
                                             std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: landing at (%.2f %.2f) refused (land %.2f gap %d dist %.1f)\n", z0, x0, dirs[d][0], dirs[d][1], mode, back, pz, px, land, int(gap), dist);
@@ -1186,6 +1238,48 @@ namespace
             for (Link const& k : kept)
                 out.prunedLinks += (k.kind & LinkShortcut) ? 1 : 0;
             out.links.swap(kept);
+
+            // Dives: from the underwater layer of a passage up to the swim layer of the open water beside it, both ways.
+            std::unordered_map<uint64, bool> seenDive;
+            auto diveBucket = [](float v) { return uint64(int64(std::floor(v / 1.5f)) & 0xFFF); };
+            for (int z = 1; z < h - 1; ++z)
+                for (int x = 1; x < w - 1; ++x)
+                {
+                    rcCompactCell const& c = chf->cells[x + z * w];
+                    for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                    {
+                        uint8 const a = chf->areas[i];
+                        // From the underwater layer, or a floor under water inside a model (a passage in a WMO, whose
+                        // water the terrain's liquid doesn't cover): either lies a yard or more under a swim layer beside it.
+                        if (a == RC_NULL_AREA || (((a - 1) & 3) != KindDive && ((a - 1) & 3) != KindGround))
+                            continue;
+                        float const by = oy + chf->spans[i].y * ch;
+                        // Erosion trims the passage floor back by the body radius from its mouth, so look a little further.
+                        int const reach = int(std::ceil(BodyRadius / cs)) + 2;
+                        for (int dz = -reach; dz <= reach; ++dz)
+                            for (int dx = -reach; dx <= reach; ++dx)
+                            {
+                                if (x + dx < 0 || z + dz < 0 || x + dx >= w || z + dz >= h)
+                                    continue;
+                                rcCompactCell const& nc = chf->cells[(x + dx) + (z + dz) * w];
+                                for (int j = int(nc.index), m = int(nc.index + nc.count); j < m; ++j)
+                                {
+                                    uint8 const b = chf->areas[j];
+                                    float const wy = oy + chf->spans[j].y * ch;
+                                    if (b == RC_NULL_AREA || ((b - 1) & 3) != KindWater || wy < by + 1.f)
+                                        continue;
+                                    Link link;
+                                    link.a[0] = ox + (x + 0.5f) * cs; link.a[1] = by; link.a[2] = oz + (z + 0.5f) * cs;
+                                    link.b[0] = ox + (x + dx + 0.5f) * cs; link.b[1] = wy; link.b[2] = oz + (z + dz + 0.5f) * cs;
+                                    link.kind = LinkDive;
+                                    uint64 const key = diveBucket(link.a[0]) | diveBucket(link.a[2]) << 12 | diveBucket(by) << 24
+                                        | diveBucket(wy) << 36;
+                                    if (seenDive.emplace(key, true).second)
+                                        out.links.push_back(link);
+                                }
+                            }
+                    }
+                }
         }
 
         // ORION_NAV_DUMP: this tile's jump and drop links near the point, for the 3D viewer (L <kind> start landing, WoW
