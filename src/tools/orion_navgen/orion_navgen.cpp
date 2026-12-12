@@ -268,19 +268,27 @@ namespace
         bool fine = false;
         bool tall = false;
         int overflow = 0;                                    // layers taller than 255 height steps (heights would wrap)
+        bool layersFailed = false;                           // too many regions for the layer builder at these cells
+        bool coarsened = false;                              // a fine tile rebuilt with coarse cells after that
         int objectCells = 0;                                 // cells tagged "on an object"
         double seconds = 0;
     };
 
+    // A copy of rcBuildHeightfieldLayers with 16-bit region ids (OrionLayers.cpp).
+}
+bool orionBuildHeightfieldLayers(rcContext* ctx, rcCompactHeightfield& chf, int borderSize, int walkableHeight, rcHeightfieldLayerSet& lset);
+namespace
+{
     // Builds one Detour tile (dx, dz within the map tile).
-    TileOut BuildTile(Geometry const& g, int dx, int dz, int tileX, int tileZ, bool tall = false)
+    TileOut BuildTile(Geometry const& g, int dx, int dz, int tileX, int tileZ, bool tall = false, bool forceCoarse = false)
     {
         TileOut out;
         int const idx = dx + dz * TilesPerGrid;
         if (g.solidBuckets[idx].empty() && g.liquidBuckets[idx].empty())
             return out;
 
-        out.fine = g.detailed[idx];
+        out.fine = g.detailed[idx] && !forceCoarse;
+        out.coarsened = g.detailed[idx] && forceCoarse;
         out.tall = tall;
         int const cells = out.fine ? FineCells : CoarseCells;
         float const cs = TileSize / cells;
@@ -339,6 +347,12 @@ namespace
             float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
             uint8 tag = mesh.solidTriOrion[t];
             bool walkable = len > 0.f && n[1] / len >= minNormalY;
+            if (static char const* slopeDump = std::getenv("ORION_SLOPE_DUMP"); slopeDump)
+            {
+                float bx0, by0, bx1, by1;
+                if (std::sscanf(slopeDump, "%f|%f|%f|%f", &bx0, &by0, &bx1, &by1) == 4 && a[2] >= bx0 && a[2] <= bx1 && a[0] >= by0 && a[0] <= by1)
+                    std::printf("tri tag %d slope %.1f walk %d  (%.2f %.2f %.2f) (%.2f %.2f %.2f) (%.2f %.2f %.2f)\n", int(mesh.solidTriOrion[t]), len > 0.f ? std::acos(n[1] / len) * 57.2958f : -1.f, int(walkable), a[2], a[0], a[1], b[2], b[0], b[1], c[2], c[0], c[1]);
+            }
             tris.insert(tris.end(), tri, tri + 3);
             areas.push_back(walkable ? Code(KindGround, 0, false) : RC_NULL_AREA);
             if ((tag & 3) != 2)
@@ -367,6 +381,7 @@ namespace
         int const nv = int(mesh.solidVerts.size() / 3);
         if (!rcCreateHeightfield(&ctx, *solid, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cs, ch))
         {
+            if (std::getenv("ORION_NAV_TIMES")) std::printf("tile %d,%d of map tile %d,%d: failed at line 376\n", dx, dz, tileX, tileZ);
             cleanup();
             return out;
         }
@@ -432,6 +447,7 @@ namespace
 
         if (!rcBuildCompactHeightfield(&ctx, minHeight, climb, *solid, *chf) || !rcErodeWalkableArea(&ctx, radius, *chf))
         {
+            if (std::getenv("ORION_NAV_TIMES")) std::printf("tile %d,%d of map tile %d,%d: failed at line 441\n", dx, dz, tileX, tileZ);
             cleanup();
             return out;
         }
@@ -572,8 +588,9 @@ namespace
         }
 
         // Height layers for the tile cache, compressed. Orion builds the polygons from them at run time, with live objects added.
-        if (!rcBuildHeightfieldLayers(&ctx, *chf, border, minHeight, *lset))
+        if (!orionBuildHeightfieldLayers(&ctx, *chf, border, minHeight, *lset))
         {
+            out.layersFailed = true;  // too many regions for one layer set (over 254): the caller retries with coarser cells
             cleanup();
             return out;
         }
@@ -754,7 +771,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -763,6 +780,8 @@ int main(int argc, char** argv)
             worst = std::max(worst, r.seconds);
             overflow += r.overflow;
             tallTiles += r.tall ? 1 : 0;
+            coarsened += r.coarsened ? 1 : 0;
+            failed += r.layersFailed ? 1 : 0;
             objectCells += r.objectCells;
             if (!r.layers.empty())
             {
@@ -811,7 +830,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").c_str(),
+                (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };
@@ -845,6 +864,20 @@ int main(int argc, char** argv)
                         for (auto& l : s.results[i].layers)
                             dtFree(l.data);
                         s.results[i] = BuildTile(*s.geo, dx, dz, baseX + dx, baseZ + dz, true);
+                    }
+
+                    // A complex building can give a fine tile more regions than the layer builder can number (254): build
+                    // it with coarse cells rather than leave a hole in the mesh.
+                    if (s.results[i].layersFailed && s.results[i].fine)
+                    {
+                        bool const wasTall = s.results[i].tall;
+                        s.results[i] = BuildTile(*s.geo, dx, dz, baseX + dx, baseZ + dz, wasTall, true);
+                        if (s.results[i].overflow > 0 && !wasTall)
+                        {
+                            for (auto& l : s.results[i].layers)
+                                dtFree(l.data);
+                            s.results[i] = BuildTile(*s.geo, dx, dz, baseX + dx, baseZ + dz, true, true);
+                        }
                     }
                     s.results[i].seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count();
                 }

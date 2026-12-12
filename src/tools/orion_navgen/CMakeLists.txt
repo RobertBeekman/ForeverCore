@@ -4,6 +4,7 @@ set(TILECACHE ${CMAKE_SOURCE_DIR}/dep/recastnavigation/DetourTileCache)
 
 add_executable(orion_navgen
   orion_navgen.cpp
+  OrionLayers.cpp
   ${TILECACHE}/Source/DetourTileCacheBuilder.cpp)
 
 target_include_directories(orion_navgen
