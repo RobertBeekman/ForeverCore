@@ -28,6 +28,14 @@
 #include "VMapManager.h"
 #include <cstring>
 #include <unordered_map>
+#include <cstdio>
+#include <cstdlib>
+
+namespace
+{
+    // Orion: id of the model instance being loaded, for ORION_MODEL_DUMP
+    thread_local uint32 OrionModelId = 0;
+}
 
 namespace MMAP
 {
@@ -653,6 +661,7 @@ namespace MMAP
             G3D::Vector3 position = instance.iPos;
             position.x -= 32 * GRID_SIZE;
             position.y -= 32 * GRID_SIZE;
+            OrionModelId = instance.ID;
             loadVMapModel(worldModel, position, instance.GetInvRot(), instance.iScale, meshData, vmapManager);
         }
 
@@ -678,9 +687,54 @@ namespace MMAP
             std::size_t triCountAfter = meshData.solidTris.size() / 3;
             std::size_t trianglesAdded = triCountAfter - triCountBefore;
 
+            // Orion: with ORION_MODEL_DUMP="path|minX|minY|maxX|maxY" set, append every collision triangle with a corner in that
+            // WoW-coordinate box as "id isM2 mogpFlags x1 y1 z1 x2 y2 z2 x3 y3 z3". Recast's x/y/z are WoW's y/z/x here.
+            if (char const* modelDump = std::getenv("ORION_MODEL_DUMP"))
+            {
+                char path[512];
+                float minX, minY, maxX, maxY;
+                if (std::sscanf(modelDump, "%511[^|]|%f|%f|%f|%f", path, &minX, &minY, &maxX, &maxY) == 5)
+                {
+                    FILE* dump = nullptr;
+                    float const* v = meshData.solidVerts.data();
+                    int const* t = meshData.solidTris.data();
+                    for (std::size_t i = triCountBefore; i < triCountAfter; ++i)
+                    {
+                        bool inside = false;
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            float const* p = v + t[i * 3 + k] * 3;
+                            if (p[2] >= minX && p[2] <= maxX && p[0] >= minY && p[0] <= maxY)
+                                inside = true;
+                        }
+
+                        if (!inside)
+                            continue;
+
+                        if (!dump && !(dump = std::fopen(path, "a")))
+                            break;
+
+                        std::fprintf(dump, "%u %d %u", OrionModelId, isM2 ? 1 : 0, it->GetMogpFlags());
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            float const* p = v + t[i * 3 + k] * 3;
+                            std::fprintf(dump, " %.3f %.3f %.3f", p[2], p[0], p[1]);
+                        }
+
+                        std::fprintf(dump, "\n");
+                    }
+
+                    if (dump)
+                        std::fclose(dump);
+                }
+            }
+
             // Road-aware mmaps Phase 2: extend solidTriRoadFlags in parallel
             // to solidTris. If this group has road flags from the sidecar,
             // copy them in; otherwise pad with zeros.
+            meshData.solidTriOrion.resize(triCountBefore, 0);
+            meshData.solidTriOrion.resize(triCountAfter, isM2 ? uint8(2) : uint8(1 | ((it->GetMogpFlags() & 0x2000) ? 4 : 0)));
+
             meshData.solidTriRoadFlags.resize(triCountAfter, 0);
             std::vector<uint8> const& groupFlags = it->triangleRoadFlags;
             if (!groupFlags.empty() && groupFlags.size() == it->GetTriangles().size())

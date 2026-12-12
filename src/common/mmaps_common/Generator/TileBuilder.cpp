@@ -340,6 +340,32 @@ namespace MMAP
 
                 rcFilterLowHangingWalkableObstacles(&m_rcContext, config.walkableClimb, *tile.solid);
                 rcFilterLedgeSpans(&m_rcContext, tileCfg.walkableHeight, tileCfg.walkableClimb, *tile.solid);
+
+                // Orion: with ORION_HEADROOM_DUMP set, append every walkable span with 4..16 cells of free height above it
+                // (before the low-height filter drops them) as "wowX wowY floorZ headroom" lines. Recast's x/y/z are WoW's
+                // y/z/x here.
+                if (char const* headroomDump = std::getenv("ORION_HEADROOM_DUMP"))
+                {
+                    if (FILE* dump = fopen(headroomDump, "a"))
+                    {
+                        rcHeightfield const& hf = *tile.solid;
+                        for (int sz = 0; sz < hf.height; ++sz)
+                            for (int sx = 0; sx < hf.width; ++sx)
+                                for (rcSpan const* s = hf.spans[sx + sz * hf.width]; s; s = s->next)
+                                {
+                                    if (s->area == RC_NULL_AREA || !s->next)
+                                        continue;
+                                    int gap = int(s->next->smin) - int(s->smax);
+                                    if (gap < 4 || gap > 16)
+                                        continue;
+                                    float rx = hf.bmin[0] + (sx + 0.5f) * hf.cs, rz = hf.bmin[2] + (sz + 0.5f) * hf.cs;
+                                    float ry = hf.bmin[1] + s->smax * hf.ch;
+                                    fprintf(dump, "%.2f\t%.2f\t%.2f\t%.2f\n", rz, rx, ry, gap * hf.ch);
+                                }
+                        fclose(dump);
+                    }
+                }
+
                 rcFilterWalkableLowHeightSpans(&m_rcContext, tileCfg.walkableHeight, *tile.solid);
 
                 // add liquid triangles

@@ -1,0 +1,210 @@
+// Orion: writes one TSV line per item from the client's own DB2 files:
+// id, name, quality, sell price (copper), buy price, max stack, bag slots, class, subclass, bonding, start quest, item level,
+// required level. Usage: item_db2_dump <dbc/enUS dir> <out.tsv>
+
+#include "DB2FileSystemSource.h"
+#include "DB2LoadInfo.h"
+#include <cstdio>
+#include <exception>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// Calls f(id, record) for every record and every copy of one, under the copy's id.
+template <typename F>
+static void ForEachRecord(std::string const& path, DB2LoadInfo const* info, F f)
+{
+    DB2FileSystemSource source(path);
+    DB2FileLoader loader;
+    loader.Load(&source, info);
+    std::unordered_map<uint32, uint32> index; // id -> record number
+    for (uint32 i = 0; i < loader.GetRecordCount(); ++i)
+        if (DB2Record r = loader.GetRecord(i))
+        {
+            index[r.GetId()] = i;
+            f(r.GetId(), r);
+        }
+    for (uint32 i = 0; i < loader.GetRecordCopyCount(); ++i)
+    {
+        DB2RecordCopy copy = loader.GetRecordCopy(i);
+        auto from = index.find(copy.SourceRowId);
+        if (from != index.end())
+            f(copy.NewRowId, loader.GetRecord(from->second));
+    }
+}
+
+// "models" mode: <out> gets one line per creature display: display id, model id, display scale, collision height, collision
+// width, model scale, mount height; <out>.races gets race, sex, display id for every playable race model. The server works out
+// a unit's collision height from these (Unit::GetCollisionHeight).
+static int DumpModels(std::string const& dir, char const* outPath)
+{
+    try
+    {
+        struct Model { float height, width, scale, mount; };
+        std::unordered_map<uint32, Model> models;
+        ForEachRecord(dir + "/CreatureModelData.db2", &CreatureModelDataLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            models[id] = { r.GetFloat("CollisionHeight"), r.GetFloat("CollisionWidth"), r.GetFloat("ModelScale"), r.GetFloat("MountHeight") };
+        });
+
+        FILE* out = std::fopen(outPath, "w");
+        if (!out)
+            return 2;
+        uint32 n = 0;
+        ForEachRecord(dir + "/CreatureDisplayInfo.db2", &CreatureDisplayInfoLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            uint32 modelId = r.GetUInt16("ModelID");
+            auto m = models.find(modelId);
+            if (m == models.end())
+                return;
+            std::fprintf(out, "%u\t%u\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\n", id, modelId, r.GetFloat("CreatureModelScale"), m->second.height,
+                m->second.width, m->second.scale, m->second.mount);
+            ++n;
+        });
+        std::fclose(out);
+
+        std::unordered_map<uint32, std::pair<int, uint32>> chrModels; // chr model id -> sex, display id
+        ForEachRecord(dir + "/ChrModel.db2", &ChrModelLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            chrModels[id] = { int(int8(r.GetUInt8("Sex"))), r.GetUInt32("DisplayID") };
+        });
+        FILE* races = std::fopen((std::string(outPath) + ".races").c_str(), "w");
+        if (!races)
+            return 2;
+        ForEachRecord(dir + "/ChrRaceXChrModel.db2", &ChrRaceXChrModelLoadInfo::Instance, [&](uint32, DB2Record const& r)
+        {
+            auto c = chrModels.find(uint32(r.GetInt32("ChrModelID")));
+            if (c != chrModels.end())
+                std::fprintf(races, "%u\t%d\t%u\n", unsigned(r.GetUInt8("ChrRacesID")), c->second.first, c->second.second);
+        });
+        std::fclose(races);
+        std::printf("%zu models, %u displays\n", models.size(), n);
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 3;
+    }
+    return 0;
+}
+
+// "locks" mode: <out> gets one line per lock: id, then type:index:skill for each used slot. Type 1 is an item (index = item id),
+// type 2 a lock type such as lockpicking or opening (index = LockType id, skill = required skill). This is how a door or chest
+// says what opens it.
+static int DumpLocks(std::string const& dir, char const* outPath)
+{
+    try
+    {
+        FILE* out = std::fopen(outPath, "w");
+        if (!out)
+            return 2;
+        uint32 n = 0;
+        ForEachRecord(dir + "/Lock.db2", &LockLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            std::fprintf(out, "%u", id);
+            for (int k = 1; k <= 8; ++k)
+            {
+                std::string s = std::to_string(k);
+                uint8 type = r.GetUInt8(("Type" + s).c_str());
+                if (type)
+                    std::fprintf(out, "\t%u:%d:%u", unsigned(type), r.GetInt32(("Index" + s).c_str()), unsigned(r.GetUInt16(("Skill" + s).c_str())));
+            }
+            std::fprintf(out, "\n");
+            ++n;
+        });
+        std::fclose(out);
+        std::printf("%u locks\n", n);
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 3;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 3)
+    {
+        std::fprintf(stderr, "usage: item_db2_dump <dbc dir> <out.tsv>\n");
+        return 1;
+    }
+
+    std::string dir = argv[1];
+    if (argc >= 4 && std::string(argv[3]) == "models")
+        return DumpModels(dir, argv[2]);
+    if (argc >= 4 && std::string(argv[3]) == "locks")
+        return DumpLocks(dir, argv[2]);
+
+    try
+    {
+        std::unordered_map<uint32, std::pair<int32, uint32>> classes; // id -> class, subclass
+        {
+            DB2FileSystemSource source(dir + "/Item.db2");
+            DB2FileLoader loader;
+            loader.Load(&source, &ItemLoadInfo::Instance);
+            for (uint32 i = 0; i < loader.GetRecordCount(); ++i)
+            {
+                DB2Record r = loader.GetRecord(i);
+                if (!r)
+                    continue;
+                classes[r.GetId()] = { r.GetInt32("ClassID"), r.GetUInt8("SubclassID") };
+            }
+            for (uint32 i = 0; i < loader.GetRecordCopyCount(); ++i)
+            {
+                DB2RecordCopy copy = loader.GetRecordCopy(i);
+                auto from = classes.find(copy.SourceRowId);
+                if (from != classes.end())
+                    classes[copy.NewRowId] = from->second;
+            }
+            std::printf("Item.db2: %u records, %u copies, %zu ids\n", loader.GetRecordCount(), loader.GetRecordCopyCount(), classes.size());
+        }
+
+        DB2FileSystemSource source(dir + "/ItemSparse.db2");
+        DB2FileLoader loader;
+        loader.Load(&source, &ItemSparseLoadInfo::Instance);
+        FILE* out = std::fopen(argv[2], "w");
+        if (!out)
+            return 2;
+
+        // Copies share a source row's fields under a new id.
+        std::unordered_multimap<uint32, uint32> copies; // source row id -> new id
+        for (uint32 i = 0; i < loader.GetRecordCopyCount(); ++i)
+        {
+            DB2RecordCopy copy = loader.GetRecordCopy(i);
+            copies.emplace(copy.SourceRowId, copy.NewRowId);
+        }
+        std::printf("ItemSparse.db2: %u records, %u copies\n", loader.GetRecordCount(), loader.GetRecordCopyCount());
+
+        uint32 n = 0;
+        for (uint32 i = 0; i < loader.GetRecordCount(); ++i)
+        {
+            DB2Record r = loader.GetRecord(i);
+            if (!r)
+                continue;
+            std::vector<uint32> ids{ r.GetId() };
+            auto range = copies.equal_range(r.GetId());
+            for (auto it = range.first; it != range.second; ++it)
+                ids.push_back(it->second);
+            for (uint32 id : ids)
+            {
+            auto c = classes.find(id);
+            std::fprintf(out, "%u\t%s\t%d\t%u\t%u\t%d\t%u\t%d\t%u\t%u\t%d\t%u\t%d\n", id, r.GetString("Display"),
+                int(int8(r.GetUInt8("OverallQualityID"))), r.GetUInt32("SellPrice"), r.GetUInt32("BuyPrice"), r.GetInt32("Stackable"),
+                unsigned(r.GetUInt8("ContainerSlots")), c != classes.end() ? c->second.first : -1,
+                c != classes.end() ? c->second.second : 0u, unsigned(r.GetUInt8("Bonding")), r.GetInt32("StartQuestID"),
+                unsigned(r.GetUInt16("ItemLevel")), int(int8(r.GetUInt8("RequiredLevel"))));
+            ++n;
+            }
+        }
+        std::fclose(out);
+        std::printf("%u items\n", n);
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 3;
+    }
+    return 0;
+}

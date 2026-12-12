@@ -94,6 +94,9 @@ namespace MMAP
         // sidecar). Triangles from terrain MCNKs leave the byte = 0.
         // TileBuilder consults this when seeding triangle area_id.
         std::vector<uint8> solidTriRoadFlags;
+        // Orion: per solid triangle, where it came from: 0 terrain, 1 building (WMO), 2 small model (M2); plus 4 when the
+        // building group is indoor (mogp 0x2000). Kept in step with solidTris.
+        std::vector<uint8> solidTriOrion;
     };
 
     class TC_MMAPS_COMMON_API TerrainBuilder

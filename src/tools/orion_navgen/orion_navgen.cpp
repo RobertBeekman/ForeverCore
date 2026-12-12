@@ -1,0 +1,855 @@
+// Orion: builds Orion's own navigation mesh for a player body from the extracted maps/vmaps.
+//
+// Geometry comes from TerrainBuilder (terrain, buildings, small models, liquids); everything after that is Orion's own:
+//  - each 533-yard map tile becomes 32 x 32 Detour tiles of 16.7 yards, built in parallel;
+//  - Detour tiles touching a building use 0.107-yard cells, the rest 0.214 (thin models still block there); cell height 0.1;
+//  - player body rules: 50 degree slopes, 0.94 step, 0.3055 radius, 1.0 minimum height (the smallest playable body);
+//  - per cell: headroom band from terrain and buildings only (small models don't stop you by height), indoor, and "on an object"
+//    (the top of a chair, table or crate you'd climb onto: only a hurried route uses those).
+//
+// Output is for Detour's tile cache, so Orion can drop live objects (chairs, closed doors) onto the mesh at run time: compressed
+// height layers instead of finished tiles. Tiles are small because a layer stores one byte per cell for size and height.
+//  <out>/MMMM.onav: dtNavMeshParams plus the tile cache settings for fine and coarse tiles.
+//  <out>/MMMM_XX_YY.otile: every compressed layer of that map tile, each with the cache (fine or coarse) it belongs to.
+// Usage: orion_navgen <map> <tileX,tileY>[;<tileX,tileY>...] [--threads N] [--input dir] [--out dir]
+// Polygon flags (Orion sets them when it builds the tiles): terrain bit (ground 0x1, water 0x4, magma 0x8) | headroom band << 8 |
+// indoor << 10 | on an object << 11.
+
+#include "DB2FileLoader.h"
+#include "DB2FileSystemSource.h"
+#include "ExtractorDB2LoadInfo.h"
+#include "MMapDefines.h"
+#include "TerrainBuilder.h"
+#include "VMapManager.h"
+#include <DetourNavMesh.h>
+#include <DetourNavMeshBuilder.h>
+#include <DetourTileCache.h>
+#include <DetourTileCacheBuilder.h>
+#include <Recast.h>
+#include <zlib.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+    constexpr float GridSize = MMAP::GRID_SIZE;
+    constexpr int TilesPerGrid = 32;                      // Detour tiles per map tile, per side
+    constexpr float TileSize = GridSize / TilesPerGrid;   // 16.67 yards
+    constexpr int PerGrid = TilesPerGrid * TilesPerGrid;
+    constexpr int FineCells = 156;                        // cells per Detour tile side near buildings: 0.1068
+    constexpr int CoarseCells = 78;                       // in open terrain: 0.2137
+    constexpr float CellHeight = 0.1f;                    // a layer holds 255 steps: 25.5 yards of height per tile
+    constexpr float ObjectStep = 0.3f;                    // an object surface you step up onto by more than this is furniture
+
+    constexpr float MaxSlopeDegrees = 50.f;
+    constexpr float StepHeight = 0.94f;
+    constexpr float BodyRadius = 0.3055f;
+    constexpr float MinBodyHeight = 1.0f;                 // the smallest playable body (gnome 1.056) fits
+    constexpr float Margin = 1.5f;                        // geometry gathered beyond a tile's edge
+
+    constexpr uint32 Magic = 0x564E414F;                  // "ONAV"
+    constexpr uint32 Version = 2;
+
+    // Area codes in the layers: 1 + kind + 4 * band + 16 * indoor + 32 * on an object (1..63). The tile cache never puts two
+    // codes in one region, so every polygon has one band and one of each tag; Orion decodes them into flags.
+    enum Kind : uint8 { KindGround = 0, KindWater = 1, KindMagma = 2 };
+    uint8 Code(int kind, int band, bool indoor, bool onObject = false)
+    {
+        return uint8(1 + kind + 4 * band + (indoor ? 16 : 0) + (onObject ? 32 : 0));
+    }
+
+    // Tile cache settings for one cell size. Fine and coarse tiles live in two caches over one navmesh.
+    dtTileCacheParams CacheParams(bool fine)
+    {
+        dtTileCacheParams p{};
+        p.orig[0] = -32 * GridSize;
+        p.orig[1] = 0.f;
+        p.orig[2] = -32 * GridSize;
+        p.width = fine ? FineCells : CoarseCells;
+        p.height = p.width;
+        p.cs = TileSize / p.width;
+        p.ch = CellHeight;
+        p.walkableHeight = MinBodyHeight;
+        p.walkableRadius = BodyRadius;
+        p.walkableClimb = StepHeight;
+        p.maxSimplificationError = 1.3f;
+        p.maxTiles = 1 << 18;
+        p.maxObstacles = 4096;
+        return p;
+    }
+
+    struct ZlibCompressor : dtTileCacheCompressor
+    {
+        int maxCompressedSize(int bufferSize) override { return int(compressBound(uLong(bufferSize))); }
+        dtStatus compress(unsigned char const* buffer, int bufferSize, unsigned char* compressed, int maxCompressedSize,
+            int* compressedSize) override
+        {
+            uLongf size = uLongf(maxCompressedSize);
+            if (compress2(compressed, &size, buffer, uLong(bufferSize), 6) != Z_OK)
+                return DT_FAILURE;
+            *compressedSize = int(size);
+            return DT_SUCCESS;
+        }
+        dtStatus decompress(unsigned char const* compressed, int compressedSize, unsigned char* buffer, int maxBufferSize,
+            int* bufferSize) override
+        {
+            uLongf size = uLongf(maxBufferSize);
+            if (uncompress(buffer, &size, compressed, uLong(compressedSize)) != Z_OK)
+                return DT_FAILURE;
+            *bufferSize = int(size);
+            return DT_SUCCESS;
+        }
+    };
+
+    // Recast stage timers, summed over all tiles when ORION_NAV_TIMES is set.
+    std::atomic<long long> StageMicros[RC_MAX_TIMERS];
+
+    class TimedContext : public rcContext
+    {
+    public:
+        explicit TimedContext(bool on) : rcContext(on) {}
+
+    protected:
+        void doResetTimers() override {}
+        void doStartTimer(rcTimerLabel label) override { start[label] = std::chrono::steady_clock::now(); }
+        void doStopTimer(rcTimerLabel label) override
+        {
+            StageMicros[label] += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start[label]).count();
+        }
+
+    private:
+        std::chrono::steady_clock::time_point start[RC_MAX_TIMERS];
+    };
+
+    std::unordered_map<uint32, uint8> LiquidTypes;
+    std::unordered_map<uint32, int16> ParentMaps;
+
+    std::unique_ptr<VMAP::VMapManager> CreateVMapManager(uint32 mapId)
+    {
+        auto vmgr = std::make_unique<VMAP::VMapManager>();
+        while (true)
+        {
+            auto p = ParentMaps.find(mapId);
+            int32 parent = p != ParentMaps.end() ? p->second : -1;
+            vmgr->InitializeThreadUnsafe(mapId, parent);
+            if (parent < 0)
+                break;
+            mapId = uint32(parent);
+        }
+
+        vmgr->GetLiquidFlagsPtr = [](uint32 liquidId) -> uint32
+        {
+            auto it = LiquidTypes.find(liquidId);
+            return it != LiquidTypes.end() ? (1u << it->second) : 0u;
+        };
+        vmgr->LoadPathOnlyModels = true;
+        return vmgr;
+    }
+
+    void LoadDb2(std::string const& dbc)
+    {
+        {
+            DB2FileSystemSource source(dbc + "/LiquidType.db2");
+            DB2FileLoader db2;
+            db2.Load(&source, &LiquidTypeLoadInfo::Instance);
+            for (uint32 i = 0; i < db2.GetRecordCount(); ++i)
+                if (DB2Record r = db2.GetRecord(i))
+                    LiquidTypes[r.GetId()] = r.GetUInt8("SoundBank");
+        }
+        {
+            DB2FileSystemSource source(dbc + "/Map.db2");
+            DB2FileLoader db2;
+            db2.Load(&source, &MapLoadInfo::Instance);
+            for (uint32 i = 0; i < db2.GetRecordCount(); ++i)
+                if (DB2Record r = db2.GetRecord(i))
+                {
+                    int16 parent = int16(r.GetUInt16("ParentMapID"));
+                    if (parent < 0)
+                        parent = int16(r.GetUInt16("CosmeticParentMapID"));
+                    ParentMaps[r.GetId()] = parent;
+                }
+        }
+    }
+
+    // One map tile's geometry, with triangles bucketed per Detour tile.
+    struct Geometry
+    {
+        MMAP::MeshData mesh;
+        float minY = 0, maxY = 0;
+        float originX = 0, originZ = 0;                      // Recast bmin of the map tile
+        std::vector<int> solidBuckets[TilesPerGrid * TilesPerGrid];
+        std::vector<int> liquidBuckets[TilesPerGrid * TilesPerGrid];
+        bool detailed[TilesPerGrid * TilesPerGrid] = {};     // a building touches the tile: fine cells
+        bool hasModels[TilesPerGrid * TilesPerGrid] = {};    // a small model touches the tile
+    };
+
+    void Bucket(std::vector<float> const& verts, std::vector<int> const& tris, float originX, float originZ,
+        std::vector<int>* buckets, std::vector<uint8> const* tags, bool* detailed, bool* hasModels)
+    {
+        for (std::size_t t = 0; t < tris.size() / 3; ++t)
+        {
+            float minX = 1e9f, maxX = -1e9f, minZ = 1e9f, maxZ = -1e9f;
+            for (int k = 0; k < 3; ++k)
+            {
+                float const* v = &verts[tris[t * 3 + k] * 3];
+                minX = std::min(minX, v[0]); maxX = std::max(maxX, v[0]);
+                minZ = std::min(minZ, v[2]); maxZ = std::max(maxZ, v[2]);
+            }
+
+            int x0 = std::max(0, int(std::floor((minX - Margin - originX) / TileSize)));
+            int x1 = std::min(TilesPerGrid - 1, int(std::floor((maxX + Margin - originX) / TileSize)));
+            int z0 = std::max(0, int(std::floor((minZ - Margin - originZ) / TileSize)));
+            int z1 = std::min(TilesPerGrid - 1, int(std::floor((maxZ + Margin - originZ) / TileSize)));
+            uint8 tag = tags && t < tags->size() ? (*tags)[t] : 0;
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0; x <= x1; ++x)
+                {
+                    int i = x + z * TilesPerGrid;
+                    buckets[i].push_back(int(t));
+                    if (detailed && (tag & 3) == 1)
+                        detailed[i] = true;
+                    if (hasModels && (tag & 3) == 2)
+                        hasModels[i] = true;
+                }
+        }
+    }
+
+    std::unique_ptr<Geometry> LoadGeometry(MMAP::TerrainBuilder& terrain, uint32 mapId, uint32 tileX, uint32 tileY)
+    {
+        auto g = std::make_unique<Geometry>();
+        std::unique_ptr<VMAP::VMapManager> vmgr = CreateVMapManager(mapId);
+        terrain.loadMap(mapId, tileX, tileY, g->mesh, vmgr.get());
+        terrain.loadVMap(mapId, tileX, tileY, g->mesh, vmgr.get());
+        if (g->mesh.solidVerts.empty() && g->mesh.liquidVerts.empty())
+            return nullptr;
+
+        g->mesh.solidTriOrion.resize(g->mesh.solidTris.size() / 3, 0);
+        g->originX = (32 - int(tileY)) * GridSize - GridSize;
+        g->originZ = (32 - int(tileX)) * GridSize - GridSize;
+
+        g->minY = 1e9f; g->maxY = -1e9f;
+        for (auto const* list : { &g->mesh.solidVerts, &g->mesh.liquidVerts })
+            for (std::size_t i = 1; i < list->size(); i += 3)
+            {
+                g->minY = std::min(g->minY, (*list)[i]);
+                g->maxY = std::max(g->maxY, (*list)[i]);
+            }
+
+        Bucket(g->mesh.solidVerts, g->mesh.solidTris, g->originX, g->originZ, g->solidBuckets, &g->mesh.solidTriOrion, g->detailed, g->hasModels);
+        Bucket(g->mesh.liquidVerts, g->mesh.liquidTris, g->originX, g->originZ, g->liquidBuckets, nullptr, nullptr, nullptr);
+        return g;
+    }
+
+    struct Layer
+    {
+        unsigned char* data = nullptr;                       // compressed tile cache layer (dtAlloc'd)
+        int size = 0;
+    };
+
+    struct TileOut
+    {
+        std::vector<Layer> layers;
+        bool fine = false;
+        int overflow = 0;                                    // layers taller than 255 height steps (heights would wrap)
+        int objectCells = 0;                                 // cells tagged "on an object"
+        double seconds = 0;
+    };
+
+    // Builds one Detour tile (dx, dz within the map tile).
+    TileOut BuildTile(Geometry const& g, int dx, int dz, int tileX, int tileZ)
+    {
+        TileOut out;
+        int const idx = dx + dz * TilesPerGrid;
+        if (g.solidBuckets[idx].empty() && g.liquidBuckets[idx].empty())
+            return out;
+
+        out.fine = g.detailed[idx];
+        int const cells = out.fine ? FineCells : CoarseCells;
+        float const cs = TileSize / cells;
+        float const ch = CellHeight;
+        int const radius = int(std::ceil(BodyRadius / cs));
+        int const climb = int(std::floor(StepHeight / ch));
+        int const minHeight = int(std::ceil(MinBodyHeight / ch));
+        int const border = radius + 3;
+
+        rcConfig cfg{};
+        cfg.cs = cs;
+        cfg.ch = ch;
+        cfg.walkableSlopeAngle = MaxSlopeDegrees;
+        cfg.walkableHeight = minHeight;
+        cfg.walkableClimb = climb;
+        cfg.walkableRadius = radius;
+        cfg.borderSize = border;
+        cfg.tileSize = cells;
+        cfg.width = cells + border * 2;
+        cfg.height = cells + border * 2;
+        cfg.maxEdgeLen = int(12.f / cs);
+        cfg.maxSimplificationError = 1.3f;
+        cfg.minRegionArea = rcSqr(8);
+        cfg.mergeRegionArea = rcSqr(20);
+        cfg.maxVertsPerPoly = DT_VERTS_PER_POLYGON;
+        cfg.detailSampleDist = 2.f;                          // floor heights to within 0.2 yards: enough for floors and ceilings
+                                                             // (0.05 cost three quarters of the build time)
+        cfg.detailSampleMaxError = 4.f * ch;
+        cfg.bmin[0] = g.originX + dx * TileSize - border * cs;
+        cfg.bmin[1] = g.minY - 1.f;
+        cfg.bmin[2] = g.originZ + dz * TileSize - border * cs;
+        cfg.bmax[0] = g.originX + (dx + 1) * TileSize + border * cs;
+        cfg.bmax[1] = g.maxY + 1.f;
+        cfg.bmax[2] = g.originZ + (dz + 1) * TileSize + border * cs;
+
+        TimedContext ctx(std::getenv("ORION_NAV_TIMES") != nullptr);
+        auto const& mesh = g.mesh;
+
+        // This tile's solid triangles, with walkable ones marked by slope and indoor.
+        std::vector<int> tris;
+        std::vector<int> ceilingTris;                          // terrain and buildings only
+        std::vector<uint8> ceilingAreas;                       // 2 for an indoor building group, 1 otherwise
+        std::vector<int> objectTris;                           // walkable tops of small models
+        std::vector<uint8> areas;
+        float const minNormalY = std::cos(MaxSlopeDegrees / 180.f * 3.14159265f);
+        for (int t : g.solidBuckets[idx])
+        {
+            int const* tri = &mesh.solidTris[t * 3];
+            float const* a = &mesh.solidVerts[tri[0] * 3];
+            float const* b = &mesh.solidVerts[tri[1] * 3];
+            float const* c = &mesh.solidVerts[tri[2] * 3];
+            float e0[3], e1[3], n[3];
+            rcVsub(e0, b, a);
+            rcVsub(e1, c, a);
+            rcVcross(n, e0, e1);
+            float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            uint8 tag = mesh.solidTriOrion[t];
+            bool walkable = len > 0.f && n[1] / len >= minNormalY;
+            tris.insert(tris.end(), tri, tri + 3);
+            areas.push_back(walkable ? Code(KindGround, 0, false) : RC_NULL_AREA);
+            if ((tag & 3) != 2)
+            {
+                ceilingTris.insert(ceilingTris.end(), tri, tri + 3);
+                ceilingAreas.push_back((tag & 4) ? 2 : 1);
+            }
+            else if (walkable)
+                objectTris.insert(objectTris.end(), tri, tri + 3);
+        }
+
+        rcHeightfield* solid = rcAllocHeightfield();
+        rcHeightfield* ceiling = nullptr;
+        rcHeightfield* objects = nullptr;
+        rcCompactHeightfield* chf = rcAllocCompactHeightfield();
+        rcHeightfieldLayerSet* lset = rcAllocHeightfieldLayerSet();
+        auto cleanup = [&]
+        {
+            rcFreeHeightField(solid);
+            rcFreeHeightField(ceiling);
+            rcFreeHeightField(objects);
+            rcFreeCompactHeightfield(chf);
+            rcFreeHeightfieldLayerSet(lset);
+        };
+
+        int const nv = int(mesh.solidVerts.size() / 3);
+        if (!rcCreateHeightfield(&ctx, *solid, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cs, ch))
+        {
+            cleanup();
+            return out;
+        }
+
+        if (!tris.empty())
+            rcRasterizeTriangles(&ctx, mesh.solidVerts.data(), nv, tris.data(), areas.data(), int(tris.size() / 3), *solid, climb);
+
+        rcFilterLowHangingWalkableObstacles(&ctx, climb, *solid);
+        rcFilterLedgeSpans(&ctx, minHeight, climb, *solid);
+        rcFilterWalkableLowHeightSpans(&ctx, minHeight, *solid);
+
+        // Headroom is measured against terrain and buildings only, without liquid surfaces. The same field says indoor: a spot is
+        // indoors when the first surface above it belongs to an indoor building group (Anvilmar's entrance floor is an exterior
+        // group, but its walls and ceiling are indoor, and the game counts it as indoors). Open terrain has neither.
+        rcHeightfield const* ceilingField = solid;
+        bool const ceilingTagged = g.detailed[idx] || !g.liquidBuckets[idx].empty();
+        if (ceilingTagged)
+        {
+            ceiling = rcAllocHeightfield();
+            if (rcCreateHeightfield(&ctx, *ceiling, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cs, ch))
+            {
+                if (!ceilingTris.empty())
+                    rcRasterizeTriangles(&ctx, mesh.solidVerts.data(), nv, ceilingTris.data(), ceilingAreas.data(), int(ceilingTris.size() / 3), *ceiling, climb);
+                ceilingField = ceiling;
+            }
+        }
+
+        // The walkable tops of small models on their own, to tell which floor cells are the top of a chair, table or crate.
+        if (!objectTris.empty())
+        {
+            objects = rcAllocHeightfield();
+            if (rcCreateHeightfield(&ctx, *objects, cfg.width, cfg.height, cfg.bmin, cfg.bmax, cs, ch))
+            {
+                std::vector<uint8> ones(objectTris.size() / 3, 1);
+                rcRasterizeTriangles(&ctx, mesh.solidVerts.data(), nv, objectTris.data(), ones.data(), int(objectTris.size() / 3), *objects, climb);
+            }
+            else
+            {
+                rcFreeHeightField(objects);
+                objects = nullptr;
+            }
+        }
+
+        // Liquid surfaces, rasterized after the filters as the server's generator does: you swim on them.
+        if (!g.liquidBuckets[idx].empty())
+        {
+            std::vector<int> ltris;
+            std::vector<uint8> lareas;
+            for (int t : g.liquidBuckets[idx])
+            {
+                uint8 type = mesh.liquidType[t];
+                int kind = type == NAV_AREA_WATER ? KindWater : type == NAV_AREA_MAGMA_SLIME ? KindMagma : -1;
+                if (kind < 0)
+                    continue;
+                ltris.insert(ltris.end(), &mesh.liquidTris[t * 3], &mesh.liquidTris[t * 3] + 3);
+                lareas.push_back(Code(kind, 3, false));
+            }
+
+            if (!ltris.empty())
+                rcRasterizeTriangles(&ctx, mesh.liquidVerts.data(), int(mesh.liquidVerts.size() / 3), ltris.data(), lareas.data(),
+                    int(ltris.size() / 3), *solid, climb);
+        }
+
+        if (!rcBuildCompactHeightfield(&ctx, minHeight, climb, *solid, *chf) || !rcErodeWalkableArea(&ctx, radius, *chf))
+        {
+            cleanup();
+            return out;
+        }
+
+        // ORION_NAV_PROBE="x y" (WoW coordinates): print that column's ceiling spans and walkable floors, for checking tags.
+        if (char const* probe = std::getenv("ORION_NAV_PROBE"))
+        {
+            float px, py;
+            if (std::sscanf(probe, "%f %f", &px, &py) == 2)
+            {
+                int ix = int((py - cfg.bmin[0]) / cs), iz = int((px - cfg.bmin[2]) / cs);
+                if (ix >= border && iz >= border && ix < cfg.width - border && iz < cfg.height - border)
+                {
+                    for (rcSpan const* s = ceilingField->spans[ix + iz * ceilingField->width]; s; s = s->next)
+                        std::printf("probe ceiling span z %.2f..%.2f area %u\n", cfg.bmin[1] + s->smin * ch, cfg.bmin[1] + s->smax * ch, unsigned(s->area));
+                    rcCompactCell const& cell = chf->cells[ix + iz * chf->width];
+                    for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                        std::printf("probe floor z %.2f area %u\n", cfg.bmin[1] + chf->spans[i].y * ch, unsigned(chf->areas[i]));
+                }
+            }
+        }
+
+        // Headroom band per walkable cell: the gap from the floor to the first terrain or building surface above. Cells whose floor
+        // is the top of a small model are candidates for "on an object".
+        std::vector<uint8> onModel(std::size_t(chf->spanCount), 0);
+        for (int z = 0; z < chf->height; ++z)
+            for (int x = 0; x < chf->width; ++x)
+            {
+                rcCompactCell const& cell = chf->cells[x + z * chf->width];
+                for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                {
+                    uint8 area = chf->areas[i];
+                    if (area == RC_NULL_AREA)
+                        continue;
+                    int code = area - 1;
+                    int kind = code & 3;
+                    if (kind != KindGround)
+                        continue;
+                    bool indoor = false;
+                    int floor = chf->spans[i].y;
+                    int gap = RC_SPAN_MAX_HEIGHT;
+                    for (rcSpan const* s = ceilingField->spans[x + z * ceilingField->width]; s; s = s->next)
+                        if (int(s->smin) > floor)
+                        {
+                            gap = int(s->smin) - floor;
+                            indoor = ceilingTagged && ceiling && s->area == 2;
+                            break;
+                        }
+                    float h = gap * ch;
+                    int band = h < 2.f ? 0 : h < 3.f ? 1 : h < 4.f ? 2 : 3;
+                    chf->areas[i] = Code(KindGround, band, indoor);
+
+                    if (objects)
+                        for (rcSpan const* s = objects->spans[x + z * objects->width]; s; s = s->next)
+                            if (std::abs(int(s->smax) - floor) <= 1)
+                            {
+                                onModel[std::size_t(i)] = 1;
+                                break;
+                            }
+                }
+            }
+
+        // A patch of model tops is furniture when every way onto it is a step up of more than ObjectStep (a chair seat, a table);
+        // when it joins the floor around it smoothly somewhere it's a walkway (a rug, a plank bridge) and stays an ordinary floor.
+        if (objects)
+        {
+            int const smooth = int(std::ceil(ObjectStep / ch));
+            std::vector<int> stack, patch;
+            for (int z = 0; z < chf->height; ++z)
+                for (int x = 0; x < chf->width; ++x)
+                {
+                    rcCompactCell const& cell = chf->cells[x + z * chf->width];
+                    for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                    {
+                        if (onModel[std::size_t(i)] != 1)
+                            continue;
+                        bool walkway = false;
+                        patch.clear();
+                        stack.assign(1, i);
+                        stack.push_back(x);
+                        stack.push_back(z);
+                        onModel[std::size_t(i)] = 2;
+                        while (!stack.empty())
+                        {
+                            int cz = stack.back(); stack.pop_back();
+                            int cx = stack.back(); stack.pop_back();
+                            int ci = stack.back(); stack.pop_back();
+                            patch.push_back(ci);
+                            rcCompactSpan const& cspan = chf->spans[ci];
+                            for (int dir = 0; dir < 4; ++dir)
+                            {
+                                int con = rcGetCon(cspan, dir);
+                                if (con == RC_NOT_CONNECTED)
+                                    continue;
+                                int nx = cx + rcGetDirOffsetX(dir), nz = cz + rcGetDirOffsetY(dir);
+                                int ni = int(chf->cells[nx + nz * chf->width].index) + con;
+                                if (chf->areas[ni] == RC_NULL_AREA)
+                                    continue;
+                                if (onModel[std::size_t(ni)] == 1)
+                                {
+                                    onModel[std::size_t(ni)] = 2;
+                                    stack.push_back(ni);
+                                    stack.push_back(nx);
+                                    stack.push_back(nz);
+                                }
+                                else if (onModel[std::size_t(ni)] == 0 && std::abs(int(chf->spans[ni].y) - int(cspan.y)) <= smooth)
+                                    walkway = true;
+                            }
+                        }
+
+                        if (!walkway)
+                            for (int pi : patch)
+                            {
+                                int code = chf->areas[pi] - 1;
+                                if ((code & 3) == KindGround)
+                                {
+                                    chf->areas[pi] = uint8(chf->areas[pi] + 32);
+                                    ++out.objectCells;
+                                }
+                            }
+                    }
+                }
+        }
+
+        if (char const* probe = std::getenv("ORION_NAV_PROBE"))
+        {
+            float px, py;
+            if (std::sscanf(probe, "%f %f", &px, &py) == 2)
+            {
+                int ix = int((py - cfg.bmin[0]) / cs), iz = int((px - cfg.bmin[2]) / cs);
+                if (ix >= border && iz >= border && ix < cfg.width - border && iz < cfg.height - border)
+                {
+                    rcCompactCell const& cell = chf->cells[ix + iz * chf->width];
+                    for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                        std::printf("probe tagged floor z %.2f code %u (tile %d,%d)\n", cfg.bmin[1] + chf->spans[i].y * ch, unsigned(chf->areas[i]), dx, dz);
+                }
+            }
+        }
+
+        // Height layers for the tile cache, compressed. Orion builds the polygons from them at run time, with live objects added.
+        if (!rcBuildHeightfieldLayers(&ctx, *chf, border, minHeight, *lset))
+        {
+            cleanup();
+            return out;
+        }
+
+        ZlibCompressor comp;
+        for (int li = 0; li < lset->nlayers; ++li)
+        {
+            rcHeightfieldLayer const& layer = lset->layers[li];
+            if (layer.hmax - layer.hmin >= 255)
+                ++out.overflow;
+
+            dtTileCacheLayerHeader header{};
+            header.magic = DT_TILECACHE_MAGIC;
+            header.version = DT_TILECACHE_VERSION;
+            header.tx = tileX;
+            header.ty = tileZ;
+            header.tlayer = li;
+            rcVcopy(header.bmin, layer.bmin);
+            rcVcopy(header.bmax, layer.bmax);
+            header.width = (unsigned char)layer.width;
+            header.height = (unsigned char)layer.height;
+            header.minx = (unsigned char)layer.minx;
+            header.maxx = (unsigned char)layer.maxx;
+            header.miny = (unsigned char)layer.miny;
+            header.maxy = (unsigned char)layer.maxy;
+            header.hmin = (unsigned short)layer.hmin;
+            header.hmax = (unsigned short)layer.hmax;
+
+            Layer l;
+            if (dtStatusSucceed(dtBuildTileCacheLayer(&comp, &header, layer.heights, layer.areas, layer.cons, &l.data, &l.size)))
+                out.layers.push_back(l);
+        }
+
+        cleanup();
+        return out;
+    }
+
+    bool WriteParams(std::string const& outDir, uint32 mapId)
+    {
+        dtNavMeshParams p{};
+        p.orig[0] = -32 * GridSize;
+        p.orig[1] = 0.f;
+        p.orig[2] = -32 * GridSize;
+        p.tileWidth = TileSize;
+        p.tileHeight = TileSize;
+        p.maxTiles = 1 << 17;                                // tiles loaded at once (a map tile has up to 1024 plus layers)
+        p.maxPolys = 1 << 16;
+        char name[64];
+        std::snprintf(name, sizeof(name), "/%04u.onav", mapId);
+        FILE* f = std::fopen((outDir + name).c_str(), "wb");
+        if (!f)
+            return false;
+        std::fwrite(&Magic, 4, 1, f);
+        std::fwrite(&Version, 4, 1, f);
+        std::fwrite(&p, sizeof(p), 1, f);
+        dtTileCacheParams const fine = CacheParams(true), coarse = CacheParams(false);
+        std::fwrite(&fine, sizeof(fine), 1, f);
+        std::fwrite(&coarse, sizeof(coarse), 1, f);
+        std::fclose(f);
+        return true;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 3)
+    {
+        std::fprintf(stderr, "usage: orion_navgen <map> <tileX,tileY>[;<tileX,tileY>...] [--threads N] [--input dir] [--out dir]\n");
+        return 1;
+    }
+
+    uint32 mapId = uint32(std::atoi(argv[1]));
+    std::vector<std::pair<int, int>> grids;
+    {
+        std::string list = argv[2];
+        std::size_t pos = 0;
+        while (pos < list.size())
+        {
+            std::size_t end = list.find(';', pos);
+            std::string item = list.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+            int x, y;
+            if (std::sscanf(item.c_str(), "%d,%d", &x, &y) == 2)
+                grids.emplace_back(x, y);
+            if (end == std::string::npos)
+                break;
+            pos = end + 1;
+        }
+    }
+
+    unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    std::string input = ".", outDir = "orion-nav";
+    for (int i = 3; i + 1 < argc; i += 2)
+    {
+        if (!std::strcmp(argv[i], "--threads"))
+            threads = std::max(1, std::atoi(argv[i + 1]));
+        else if (!std::strcmp(argv[i], "--input"))
+            input = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--out"))
+            outDir = argv[i + 1];
+    }
+
+    try
+    {
+        LoadDb2(input + "/dbc/enUS");
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "error loading DB2: %s\n", e.what());
+        return 2;
+    }
+
+    MMAP::CreateVMapManager = &CreateVMapManager;
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+    if (!WriteParams(outDir, mapId))
+    {
+        std::fprintf(stderr, "cannot write to %s\n", outDir.c_str());
+        return 3;
+    }
+
+    MMAP::TerrainBuilder terrain(input, false);
+    std::printf("map %u, %zu map tiles, %u threads\n", mapId, grids.size(), threads);
+    auto start = std::chrono::steady_clock::now();
+
+    // One job per Detour tile across all map tiles, so threads flow from one map tile into the next instead of waiting for a
+    // map tile's slowest piece. A loader keeps up to LoadAhead map tiles of geometry ready; a map tile is written and freed as
+    // soon as its last Detour tile is done.
+    constexpr std::size_t LoadAhead = 3;
+
+    struct Slot
+    {
+        std::unique_ptr<Geometry> geo;
+        bool loaded = false;
+        std::vector<TileOut> results = std::vector<TileOut>(PerGrid);
+        std::atomic<int> remaining{ PerGrid };
+        std::chrono::steady_clock::time_point begin;
+    };
+
+    std::size_t const n = grids.size();
+    std::vector<std::unique_ptr<Slot>> slots;
+    for (std::size_t i = 0; i < n; ++i)
+        slots.push_back(std::make_unique<Slot>());
+
+    std::mutex m, printLock;
+    std::condition_variable cv;
+    std::size_t finished = 0;
+    bool const times = std::getenv("ORION_NAV_TIMES") != nullptr;
+
+    std::thread loader([&]
+    {
+        for (std::size_t gi = 0; gi < n; ++gi)
+        {
+            {
+                std::unique_lock l(m);
+                cv.wait(l, [&] { return gi < finished + LoadAhead; });
+            }
+
+            auto geo = LoadGeometry(terrain, mapId, uint32(grids[gi].first), uint32(grids[gi].second));
+            {
+                std::lock_guard l(m);
+                slots[gi]->geo = std::move(geo);
+                slots[gi]->loaded = true;
+                slots[gi]->begin = std::chrono::steady_clock::now();
+            }
+            cv.notify_all();
+        }
+    });
+
+    auto write = [&](std::size_t gi)
+    {
+        Slot& s = *slots[gi];
+        int const tileX = grids[gi].first, tileY = grids[gi].second;
+        uint32 count = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0;
+        long long bytes = 0;
+        double cpu = 0, worst = 0;
+        for (auto const& r : s.results)
+        {
+            cpu += r.seconds;
+            worst = std::max(worst, r.seconds);
+            overflow += r.overflow;
+            objectCells += r.objectCells;
+            if (!r.layers.empty())
+            {
+                ++tiles;
+                fine += r.fine ? 1 : 0;
+            }
+            for (auto const& l : r.layers)
+            {
+                ++count;
+                bytes += l.size;
+            }
+        }
+
+        if (count > 0)
+        {
+            char name[64];
+            std::snprintf(name, sizeof(name), "/%04u_%02d_%02d.otile", mapId, tileX, tileY);
+            if (FILE* f = std::fopen((outDir + name).c_str(), "wb"))
+            {
+                std::fwrite(&Magic, 4, 1, f);
+                std::fwrite(&Version, 4, 1, f);
+                std::fwrite(&count, 4, 1, f);
+                for (auto const& r : s.results)
+                    for (auto const& l : r.layers)
+                    {
+                        int32 cache = r.fine ? 0 : 1;                // 0 fine, 1 coarse
+                        std::fwrite(&cache, 4, 1, f);
+                        std::fwrite(&l.size, 4, 1, f);
+                        std::fwrite(l.data, 1, std::size_t(l.size), f);
+                    }
+                std::fclose(f);
+            }
+        }
+
+        for (auto& r : s.results)
+            for (auto& l : r.layers)
+                dtFree(l.data);
+        s.results.clear();
+        s.results.shrink_to_fit();
+        bool const hadGeometry = s.geo != nullptr;
+        s.geo.reset();
+
+        std::lock_guard l(printLock);
+        if (!hadGeometry)
+            std::printf("[%02d,%02d] no geometry\n", tileX, tileY);
+        else
+            std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
+                objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
+                overflow ? (", " + std::to_string(overflow) + " LAYERS TOO TALL").c_str() : "",
+                times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
+        std::fflush(stdout);
+    };
+
+    std::atomic<std::size_t> cursor{ 0 };
+    std::vector<std::thread> pool;
+    for (unsigned w = 0; w < threads; ++w)
+        pool.emplace_back([&]
+        {
+            for (std::size_t j; (j = cursor.fetch_add(1)) < n * PerGrid;)
+            {
+                std::size_t const gi = j / PerGrid;
+                int const i = int(j % PerGrid);
+                Slot& s = *slots[gi];
+                {
+                    std::unique_lock l(m);
+                    cv.wait(l, [&] { return s.loaded; });
+                }
+
+                if (s.geo)
+                {
+                    // Detour tile coordinates: x along Recast x (WoW y), y along Recast z (WoW x), from the origin -32 grids.
+                    int const baseX = (63 - grids[gi].second) * TilesPerGrid;
+                    int const baseZ = (63 - grids[gi].first) * TilesPerGrid;
+                    int const dx = i % TilesPerGrid, dz = i / TilesPerGrid;
+                    auto b0 = std::chrono::steady_clock::now();
+                    s.results[i] = BuildTile(*s.geo, dx, dz, baseX + dx, baseZ + dz);
+                    s.results[i].seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count();
+                }
+
+                if (s.remaining.fetch_sub(1) == 1)
+                {
+                    write(gi);
+                    {
+                        std::lock_guard l(m);
+                        ++finished;
+                    }
+                    cv.notify_all();
+                }
+            }
+        });
+
+    for (auto& t : pool)
+        t.join();
+    loader.join();
+
+
+    if (times)
+        for (int t = 0; t < RC_MAX_TIMERS; ++t)
+            if (StageMicros[t] > 1000000)
+                std::printf("stage %d: %.1f cpu s\n", t, StageMicros[t] / 1e6);
+    std::printf("done in %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    return 0;
+}
