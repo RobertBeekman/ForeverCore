@@ -31,6 +31,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,10 +60,16 @@ namespace
     constexpr float StepHeight = 0.94f;
     constexpr float BodyRadius = 0.3055f;
     constexpr float MinBodyHeight = 1.0f;                 // the smallest playable body (gnome 1.056) fits
-    constexpr float Margin = 1.5f;                        // geometry gathered beyond a tile's edge
+    constexpr float LinkReach = 4.0f;                     // jump and drop links reach this far from the edge
+    constexpr float Margin = LinkReach + 1.5f;            // geometry gathered beyond a tile's edge
+    constexpr float JumpPeak = 1.64f;                     // measured: a standing jump rises 1.64 yards
+    constexpr float JumpAirtime = 0.825f;                 // and lands after 0.825 s on flat ground
+    constexpr float RunSpeed = 7.0f;                      // run speed, yards per second
+    constexpr float SafeFall = 14.5f;                     // falls shorter than this do no damage (server fall code)
+    constexpr float LinkBodyHeight = 1.8f;                // the body an arc must clear: dwarves to night elves on foot
 
     constexpr uint32 Magic = 0x564E414F;                  // "ONAV"
-    constexpr uint32 Version = 3;
+    constexpr uint32 Version = 4;
 
     // Area codes in the layers: 1 + kind + 4 * band + 16 * indoor + 32 * on an object (1..63). The tile cache never puts two
     // codes in one region, so every polygon has one band and one of each tag; Orion decodes them into flags.
@@ -262,6 +269,14 @@ namespace
         int size = 0;
     };
 
+    // A jump or drop link, in Recast coordinates: from a (on an edge) to b (where it lands). Kind 0 walks off, 1 jumps.
+    struct Link
+    {
+        float a[3];
+        float b[3];
+        uint8 kind;
+    };
+
     struct TileOut
     {
         std::vector<Layer> layers;
@@ -271,6 +286,7 @@ namespace
         bool layersFailed = false;                           // too many regions for the layer builder at these cells
         bool coarsened = false;                              // a fine tile rebuilt with coarse cells after that
         int objectCells = 0;                                 // cells tagged "on an object"
+        std::vector<Link> links;                             // jump and drop links starting in this tile
         double seconds = 0;
     };
 
@@ -296,7 +312,7 @@ namespace
         int const radius = int(std::ceil(BodyRadius / cs));
         int const climb = int(std::floor(StepHeight / ch));
         int const minHeight = int(std::ceil(MinBodyHeight / ch));
-        int const border = radius + 3;
+        int const border = std::max(radius + 3, int(std::ceil(LinkReach / cs)) + 2);   // room for jump arcs past the edge
 
         rcConfig cfg{};
         cfg.cs = cs;
@@ -587,6 +603,148 @@ namespace
             }
         }
 
+        // Jump and drop links: from every walkable edge cell, in 8 directions, a walk-off and a running jump are simulated with
+        // the client's measured movement (run 7 yd/s, jump peak 1.64, 0.825 s in the air on flat ground). An arc that clears
+        // everything solid with the body's height and lands on walkable ground (not furniture, not water) becomes a link: a drop
+        // off a balustrade or ledge, a jump up onto a ledge, a jump over a gap or a railing.
+        {
+            float const g = 2.f * JumpPeak / ((JumpAirtime / 2.f) * (JumpAirtime / 2.f));
+            float const jumpSpeed = g * JumpAirtime / 2.f;
+            int const w = chf->width, h = chf->height;
+            float const ox = chf->bmin[0], oy = chf->bmin[1], oz = chf->bmin[2];
+            int const dirs[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
+
+            // The walkable floor in a column within 'tol' of y, or NaN.
+            auto floorAt = [&](int cx, int cz, float y, float tol, bool landing) -> float
+            {
+                if (cx < 0 || cz < 0 || cx >= w || cz >= h)
+                    return std::numeric_limits<float>::quiet_NaN();
+                rcCompactCell const& c = chf->cells[cx + cz * w];
+                for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                {
+                    uint8 const a = chf->areas[i];
+                    if (a == RC_NULL_AREA)
+                        continue;
+                    if (landing && (((a - 1) & 3) != KindGround || ((a - 1) & 32)))
+                        continue;
+                    float const fy = oy + chf->spans[i].y * ch;
+                    if (std::fabs(fy - y) <= tol)
+                        return fy;
+                }
+
+                return std::numeric_limits<float>::quiet_NaN();
+            };
+
+            // The highest solid top in a column that the body ([feet, feet + LinkBodyHeight]) overlaps, or NaN when clear.
+            // Outside the field counts as blocked (unknown).
+            auto hit = [&](float px, float pz, float feet, bool& outside) -> float
+            {
+                int const cx = int(std::floor((px - ox) / cs)), cz = int(std::floor((pz - oz) / cs));
+                outside = cx < 0 || cz < 0 || cx >= w || cz >= h;
+                if (outside)
+                    return std::numeric_limits<float>::quiet_NaN();
+                float top = std::numeric_limits<float>::quiet_NaN();
+                for (rcSpan const* s = solid->spans[cx + cz * w]; s; s = s->next)
+                {
+                    float const lo = oy + s->smin * ch, hi = oy + s->smax * ch;
+                    if (hi > feet + 0.01f && lo < feet + LinkBodyHeight && !(hi <= top))
+                        top = hi;
+                }
+
+                return top;
+            };
+
+            std::unordered_map<uint64, bool> seen;
+            for (int z = border; z < h - border; ++z)
+                for (int x = border; x < w - border; ++x)
+                {
+                    rcCompactCell const& c = chf->cells[x + z * w];
+                    for (int i = int(c.index), n = int(c.index + c.count); i < n; ++i)
+                    {
+                        uint8 const a = chf->areas[i];
+                        if (a == RC_NULL_AREA || ((a - 1) & 3) != KindGround || ((a - 1) & 32))
+                            continue;
+                        float const y0 = oy + chf->spans[i].y * ch;
+                        float const x0 = ox + (x + 0.5f) * cs, z0 = oz + (z + 0.5f) * cs;
+                        for (int d = 0; d < 8; ++d)
+                        {
+                            // Only outward: the floor two cells on in this direction isn't one we'd just walk onto.
+                            if (!std::isnan(floorAt(x + dirs[d][0] * 2, z + dirs[d][1] * 2, y0, StepHeight, false)))
+                                continue;
+
+                            float const len = std::sqrt(float(dirs[d][0] * dirs[d][0] + dirs[d][1] * dirs[d][1]));
+                            float const ux = dirs[d][0] / len, uz = dirs[d][1] / len;
+                            for (int mode = 0; mode < 2; ++mode)
+                            {
+                                float const vy = mode == 1 ? jumpSpeed : 0.f;
+                                float const dt = 0.5f * cs / RunSpeed;
+                                float prevFeet = y0;
+                                bool gap = false, done = false;
+                                for (float t = dt; t < 3.f && !done; t += dt)
+                                {
+                                    float const dist = RunSpeed * t;
+                                    float const feet = y0 + vy * t - 0.5f * g * t * t;
+                                    if (dist > LinkReach || feet < y0 - SafeFall)
+                                        break;
+                                    float const px = x0 + ux * dist, pz = z0 + uz * dist;
+                                    // The body's centre and both sides.
+                                    float top = std::numeric_limits<float>::quiet_NaN();
+                                    for (float side : {0.f, -BodyRadius, BodyRadius})
+                                    {
+                                        bool outside = false;
+                                        float const t2 = hit(px - uz * side, pz + ux * side, feet, outside);
+                                        if (outside)
+                                        {
+                                            done = true;
+                                            break;
+                                        }
+
+                                        if (!std::isnan(t2) && !(t2 <= top))
+                                            top = t2;
+                                    }
+
+                                    if (done)
+                                        break;
+                                    int const cx = int(std::floor((px - ox) / cs)), cz = int(std::floor((pz - oz) / cs));
+                                    if (std::isnan(floorAt(cx, cz, y0, StepHeight, false)))
+                                        gap = true;
+                                    if (std::isnan(top))
+                                    {
+                                        prevFeet = feet;
+                                        continue;
+                                    }
+
+                                    // Touching something: a landing if falling onto its top, otherwise the arc is blocked.
+                                    done = true;
+                                    bool const falling = feet < prevFeet;
+                                    if (!falling || top > prevFeet + 0.05f || top < feet - 0.3f)
+                                        break;
+                                    float const land = floorAt(cx, cz, top, 2.f * ch, true);
+                                    if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < 0.6f)
+                                        break;
+
+                                    Link link;
+                                    link.a[0] = x0; link.a[1] = y0; link.a[2] = z0;
+                                    link.b[0] = px; link.b[1] = land; link.b[2] = pz;
+                                    link.kind = uint8(mode);
+                                    // One link per 1.5-yard start and landing bucket (and kind): edges are long.
+                                    auto bucket = [](float v) { return uint64(int64(std::floor(v / 1.5f)) & 0xFFF); };
+                                    uint64 const key = bucket(x0) | bucket(z0) << 12 | bucket(y0) << 24 | bucket(px) << 36
+                                        | bucket(pz) << 48 | uint64(int64(std::floor(land / 1.5f)) & 0x7) << 60 | uint64(mode) << 63;
+                                    if (seen.emplace(key, true).second)
+                                        out.links.push_back(link);
+                                }
+
+                                // A walk-off that works needs no jump.
+                                if (mode == 0 && !out.links.empty() && out.links.back().a[0] == x0 && out.links.back().a[2] == z0
+                                    && out.links.back().a[1] == y0)
+                                    break;
+                            }
+                        }
+                    }
+                }
+        }
+
         // Height layers for the tile cache, compressed. Orion builds the polygons from them at run time, with live objects added.
         if (!orionBuildHeightfieldLayers(&ctx, *chf, border, minHeight, *lset))
         {
@@ -771,7 +929,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -783,6 +941,7 @@ int main(int argc, char** argv)
             coarsened += r.coarsened ? 1 : 0;
             failed += r.layersFailed ? 1 : 0;
             objectCells += r.objectCells;
+            links += int(r.links.size());
             if (!r.layers.empty())
             {
                 ++tiles;
@@ -812,6 +971,22 @@ int main(int argc, char** argv)
                         std::fwrite(&l.size, 4, 1, f);
                         std::fwrite(l.data, 1, std::size_t(l.size), f);
                     }
+
+                // Version 4: the jump and drop links, each with the Detour tile it starts in.
+                int32 linkCount = links;
+                std::fwrite(&linkCount, 4, 1, f);
+                for (std::size_t i = 0; i < s.results.size(); ++i)
+                    for (auto const& k : s.results[i].links)
+                    {
+                        int32 const tx = (63 - tileY) * TilesPerGrid + int32(i % TilesPerGrid);
+                        int32 const ty = (63 - tileX) * TilesPerGrid + int32(i / TilesPerGrid);
+                        int32 const kind = k.kind;
+                        std::fwrite(&tx, 4, 1, f);
+                        std::fwrite(&ty, 4, 1, f);
+                        std::fwrite(k.a, 4, 3, f);
+                        std::fwrite(k.b, 4, 3, f);
+                        std::fwrite(&kind, 4, 1, f);
+                    }
                 std::fclose(f);
             }
         }
@@ -830,7 +1005,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
+                (", " + std::to_string(links) + " links") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };
