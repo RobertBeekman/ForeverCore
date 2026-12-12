@@ -123,6 +123,63 @@ static int DumpLocks(std::string const& dir, char const* outPath)
     return 0;
 }
 
+// "factions" mode: <out> gets one line per faction template: id, faction, flags, faction group, friend group, enemy group, then
+// the 8 enemy factions and the 8 friend factions. <out>.factions gets one line per faction with a reputation: id, reputation
+// index, then for each of its 4 starting-reputation slots: race mask (64 bits), class mask, base reputation, reputation flags.
+// Together they say how a creature's faction reacts to a player, the way the server works it out.
+static int DumpFactions(std::string const& dir, char const* outPath)
+{
+    try
+    {
+        FILE* out = std::fopen(outPath, "w");
+        if (!out)
+            return 2;
+        uint32 n = 0;
+        ForEachRecord(dir + "/FactionTemplate.db2", &FactionTemplateLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            std::fprintf(out, "%u\t%u\t%d\t%u\t%u\t%u", id, unsigned(r.GetUInt16("Faction")), r.GetInt32("Flags"),
+                unsigned(r.GetUInt8("FactionGroup")), unsigned(r.GetUInt8("FriendGroup")), unsigned(r.GetUInt8("EnemyGroup")));
+            for (int k = 1; k <= 8; ++k)
+                std::fprintf(out, "\t%u", unsigned(r.GetUInt16(("Enemies" + std::to_string(k)).c_str())));
+            for (int k = 1; k <= 8; ++k)
+                std::fprintf(out, "\t%u", unsigned(r.GetUInt16(("Friend" + std::to_string(k)).c_str())));
+            std::fprintf(out, "\n");
+            ++n;
+        });
+        std::fclose(out);
+
+        FILE* fout = std::fopen((std::string(outPath) + ".factions").c_str(), "w");
+        if (!fout)
+            return 2;
+        uint32 m = 0;
+        ForEachRecord(dir + "/Faction.db2", &FactionLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            int16 index = int16(r.GetUInt16("ReputationIndex"));
+            if (index < 0)
+                return;
+            std::fprintf(fout, "%u\t%d", id, int(index));
+            for (int k = 1; k <= 4; ++k)
+            {
+                std::string s = std::to_string(k);
+                uint64 race = uint64(uint32(r.GetInt32(("ReputationRaceMask" + s + "1").c_str())))
+                    | uint64(uint32(r.GetInt32(("ReputationRaceMask" + s + "2").c_str()))) << 32;
+                std::fprintf(fout, "\t%llu:%d:%d:%u", static_cast<unsigned long long>(race), int(int16(r.GetUInt16(("ReputationClassMask" + s).c_str()))),
+                    r.GetInt32(("ReputationBase" + s).c_str()), unsigned(r.GetUInt16(("ReputationFlags" + s).c_str())));
+            }
+            std::fprintf(fout, "\n");
+            ++m;
+        });
+        std::fclose(fout);
+        std::printf("%u faction templates, %u factions with reputation\n", n, m);
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 3;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 3)
@@ -134,6 +191,8 @@ int main(int argc, char** argv)
     std::string dir = argv[1];
     if (argc >= 4 && std::string(argv[3]) == "models")
         return DumpModels(dir, argv[2]);
+    if (argc >= 4 && std::string(argv[3]) == "factions")
+        return DumpFactions(dir, argv[2]);
     if (argc >= 4 && std::string(argv[3]) == "locks")
         return DumpLocks(dir, argv[2]);
 
