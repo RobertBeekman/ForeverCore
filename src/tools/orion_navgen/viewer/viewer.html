@@ -32,6 +32,7 @@ const layers = [
   { key: 'floorWater', name: 'Floor: swim', color: [0.2, 0.85, 0.95], alpha: 1, on: true, floor: true },
   { key: 'floorMagma', name: 'Floor: magma', color: [1, 0.3, 0.3], alpha: 1, on: true, floor: true },
   { key: "linkDrop", name: "Drop (walk off)", color: [1, 0.6, 0.1], alpha: 1, on: true, link: true },
+  { key: "linkPlay", name: "Drop, may jump for fun", color: [0.3, 0.9, 0.95], alpha: 1, on: true, link: true },
   { key: "linkJump", name: "Jump", color: [0.95, 0.25, 0.35], alpha: 1, on: true, link: true },
   { key: "linkWater", name: "Jump over water", color: [0.65, 0.85, 1], alpha: 1, on: true, link: true },
   { key: "linkShortcut", name: "Shortcut (hurry only)", color: [0.75, 0.45, 0.95], alpha: 1, on: false, link: true },
@@ -143,7 +144,7 @@ for (const L of layers) {
   if (L.key === 'routeWalked') tris = ribbon(R.walked || [], 0.05, 0.3);
   if (L.key === 'routeTakeoff') tris = posts(R.takeoffs || [], 0.12, 1.2);
   if (L.key === 'routeRunup') tris = posts(R.runups || [], 0.12, 0.9);
-  if (L.link) tris = arcs((S.links || {})[L.key] || [], L.key !== 'linkDrop');
+  if (L.link) tris = arcs((S.links || {})[L.key] || [], L.key !== 'linkDrop' && L.key !== 'linkPlay');
   L.buf = buffers(tris);
   if (!L.buf.count) continue;
   const lab = document.createElement('label');

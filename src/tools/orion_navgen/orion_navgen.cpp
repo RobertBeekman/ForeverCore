@@ -361,6 +361,9 @@ namespace
     // over water (a stream or puddle: routes take these rather than wading or swimming).
     // Link kind: 0 walk off, 1 jump, 2 jump over water; LinkShortcut is or'ed in when walking is about as short (hurry only).
     constexpr uint8 LinkShortcut = 4;
+    // Or'ed into a walk-off when jumping from the same spot also lands safely at the same height: the bot may jump there now
+    // and then for fun, the route unchanged.
+    constexpr uint8 LinkPlayJump = 8;
     struct Link
     {
         float a[3];
@@ -906,8 +909,11 @@ namespace
                             // Walk off from the edge; jump from the edge or after a run-up of up to 1.5 yards (a railing is jumped
                             // from a step or two back, not from right against it).
                             bool settled = false;
+                            int walkIdx = -1;  // a walk-off made here: then only a jump from the same spot is tried, as a playful one
                             for (int attempt = 0; attempt < 5 && !settled; ++attempt)
                             {
+                                if (walkIdx >= 0 && attempt > 1)
+                                    break;
                                 int const mode = attempt == 0 ? 0 : 1;
                                 float const back = attempt == 0 ? 0.f : (attempt - 1) * 0.5f;
                                 float const tx = x0 - ux * back, tz = z0 - uz * back;
@@ -938,11 +944,14 @@ namespace
                                 float const vy = mode == 1 ? jumpSpeed : 0.f;
                                 float const dt = 0.5f * cs / RunSpeed;
                                 float prevFeet = y0;
+                                // Walking off steps up onto anything within step height on the way (a low railing or lip: the
+                                // game walks you over it and off the far side), then falls from there.
+                                float baseY = y0, t0 = 0.f;
                                 bool gap = false, done = false, overWater = false;
                                 for (float t = dt; t < 3.f && !done; t += dt)
                                 {
                                     float const dist = RunSpeed * t;
-                                    float const feet = y0 + vy * t - 0.5f * g * t * t;
+                                    float const feet = mode == 1 ? y0 + vy * t - 0.5f * g * t * t : baseY - 0.5f * g * (t - t0) * (t - t0);
                                     if (dist > LinkReach + back || feet < y0 - SafeFall)
                                     {
                                         if (dbg)
@@ -976,6 +985,15 @@ namespace
                                     if (std::isnan(top))
                                     {
                                         prevFeet = feet;
+                                        continue;
+                                    }
+
+                                    // Walking off: something no higher than a step above the floor we left is stepped onto.
+                                    if (mode == 0 && top >= baseY - 0.05f && top - y0 <= StepHeight)
+                                    {
+                                        baseY = top;
+                                        t0 = t;
+                                        prevFeet = top;
                                         continue;
                                     }
 
@@ -1033,11 +1051,24 @@ namespace
                                     auto bucket = [](float v) { return uint64(int64(std::floor(v / 1.5f)) & 0xFFF); };
                                     uint64 const key = bucket(tx) | bucket(tz) << 12 | bucket(y0) << 24 | uint64(d) << 36
                                         | uint64(int64(std::floor(land / 1.5f)) & 0xFFF) << 40 | uint64(mode) << 63;
-                                    if (seen.emplace(key, true).second)
+                                    if (walkIdx >= 0)
+                                    {
+                                        // The jump from the walk-off's take-off lands safely: mark the walk-off, add no link.
+                                        if (!overWater && std::fabs(land - out.links[walkIdx].b[1]) < 0.5f)
+                                            out.links[walkIdx].kind = uint8(out.links[walkIdx].kind | LinkPlayJump);
+                                        settled = true;
+                                        continue;
+                                    }
+
+                                    bool const added = seen.emplace(key, true).second;
+                                    if (added)
                                         out.links.push_back(link);
                                     if (dbg)
                                         std::printf("linkdebug (%.2f %.2f) dir %d,%d mode %d back %.1f: LINK to (%.2f %.2f %.2f)\n", z0, x0, dirs[d][0], dirs[d][1], mode, back, pz, px, land);
-                                    settled = true;  // a duplicate of a link already made settles this direction too
+                                    if (added && mode == 0)
+                                        walkIdx = int(out.links.size()) - 1;
+                                    else
+                                        settled = true;  // a duplicate of a link already made settles this direction too
                                 }
                             }
                         }
