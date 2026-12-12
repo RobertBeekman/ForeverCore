@@ -52,6 +52,7 @@ namespace
     constexpr int FineCells = 156;                        // cells per Detour tile side near buildings: 0.1068
     constexpr int CoarseCells = 78;                       // in open terrain: 0.2137
     constexpr float CellHeight = 0.1f;                    // a layer holds 255 steps: 25.5 yards of height per tile
+    constexpr float TallCellHeight = 0.2f;                // for the rare tile steeper than that: 51 yards
     constexpr float ObjectStep = 0.3f;                    // an object surface you step up onto by more than this is furniture
 
     constexpr float MaxSlopeDegrees = 50.f;
@@ -61,7 +62,7 @@ namespace
     constexpr float Margin = 1.5f;                        // geometry gathered beyond a tile's edge
 
     constexpr uint32 Magic = 0x564E414F;                  // "ONAV"
-    constexpr uint32 Version = 2;
+    constexpr uint32 Version = 3;
 
     // Area codes in the layers: 1 + kind + 4 * band + 16 * indoor + 32 * on an object (1..63). The tile cache never puts two
     // codes in one region, so every polygon has one band and one of each tag; Orion decodes them into flags.
@@ -72,16 +73,18 @@ namespace
     }
 
     // Tile cache settings for one cell size. Fine and coarse tiles live in two caches over one navmesh.
-    dtTileCacheParams CacheParams(bool fine)
+    // Caches: 0 fine, 1 coarse, 2 fine and tall, 3 coarse and tall (tall: 0.2 height steps, for tiles too steep for 0.1).
+    dtTileCacheParams CacheParams(int cache)
     {
         dtTileCacheParams p{};
         p.orig[0] = -32 * GridSize;
         p.orig[1] = 0.f;
         p.orig[2] = -32 * GridSize;
+        bool const fine = (cache & 1) == 0;
         p.width = fine ? FineCells : CoarseCells;
         p.height = p.width;
         p.cs = TileSize / p.width;
-        p.ch = CellHeight;
+        p.ch = cache >= 2 ? TallCellHeight : CellHeight;
         p.walkableHeight = MinBodyHeight;
         p.walkableRadius = BodyRadius;
         p.walkableClimb = StepHeight;
@@ -263,13 +266,14 @@ namespace
     {
         std::vector<Layer> layers;
         bool fine = false;
+        bool tall = false;
         int overflow = 0;                                    // layers taller than 255 height steps (heights would wrap)
         int objectCells = 0;                                 // cells tagged "on an object"
         double seconds = 0;
     };
 
     // Builds one Detour tile (dx, dz within the map tile).
-    TileOut BuildTile(Geometry const& g, int dx, int dz, int tileX, int tileZ)
+    TileOut BuildTile(Geometry const& g, int dx, int dz, int tileX, int tileZ, bool tall = false)
     {
         TileOut out;
         int const idx = dx + dz * TilesPerGrid;
@@ -277,9 +281,10 @@ namespace
             return out;
 
         out.fine = g.detailed[idx];
+        out.tall = tall;
         int const cells = out.fine ? FineCells : CoarseCells;
         float const cs = TileSize / cells;
-        float const ch = CellHeight;
+        float const ch = tall ? TallCellHeight : CellHeight;
         int const radius = int(std::ceil(BodyRadius / cs));
         int const climb = int(std::floor(StepHeight / ch));
         int const minHeight = int(std::ceil(MinBodyHeight / ch));
@@ -578,7 +583,12 @@ namespace
         {
             rcHeightfieldLayer const& layer = lset->layers[li];
             if (layer.hmax - layer.hmin >= 255)
+            {
                 ++out.overflow;
+                if (std::getenv("ORION_NAV_TIMES"))
+                    std::printf("tall layer: tile %d,%d layer %d, %.1f yards (WoW x %.1f..%.1f, y %.1f..%.1f)\n", dx, dz, li, (layer.hmax - layer.hmin) * ch,
+                        layer.bmin[2], layer.bmax[2], layer.bmin[0], layer.bmax[0]);
+            }
 
             dtTileCacheLayerHeader header{};
             header.magic = DT_TILECACHE_MAGIC;
@@ -624,9 +634,11 @@ namespace
         std::fwrite(&Magic, 4, 1, f);
         std::fwrite(&Version, 4, 1, f);
         std::fwrite(&p, sizeof(p), 1, f);
-        dtTileCacheParams const fine = CacheParams(true), coarse = CacheParams(false);
-        std::fwrite(&fine, sizeof(fine), 1, f);
-        std::fwrite(&coarse, sizeof(coarse), 1, f);
+        for (int cache = 0; cache < 4; ++cache)
+        {
+            dtTileCacheParams const cp = CacheParams(cache);
+            std::fwrite(&cp, sizeof(cp), 1, f);
+        }
         std::fclose(f);
         return true;
     }
@@ -742,7 +754,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -750,6 +762,7 @@ int main(int argc, char** argv)
             cpu += r.seconds;
             worst = std::max(worst, r.seconds);
             overflow += r.overflow;
+            tallTiles += r.tall ? 1 : 0;
             objectCells += r.objectCells;
             if (!r.layers.empty())
             {
@@ -775,7 +788,7 @@ int main(int argc, char** argv)
                 for (auto const& r : s.results)
                     for (auto const& l : r.layers)
                     {
-                        int32 cache = r.fine ? 0 : 1;                // 0 fine, 1 coarse
+                        int32 cache = (r.fine ? 0 : 1) + (r.tall ? 2 : 0);
                         std::fwrite(&cache, 4, 1, f);
                         std::fwrite(&l.size, 4, 1, f);
                         std::fwrite(l.data, 1, std::size_t(l.size), f);
@@ -798,7 +811,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                overflow ? (", " + std::to_string(overflow) + " LAYERS TOO TALL").c_str() : "",
+                (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };
@@ -826,6 +839,13 @@ int main(int argc, char** argv)
                     int const dx = i % TilesPerGrid, dz = i / TilesPerGrid;
                     auto b0 = std::chrono::steady_clock::now();
                     s.results[i] = BuildTile(*s.geo, dx, dz, baseX + dx, baseZ + dz);
+                    if (s.results[i].overflow > 0)
+                    {
+                        // Too steep for 0.1 height steps: build this tile again with 0.2.
+                        for (auto& l : s.results[i].layers)
+                            dtFree(l.data);
+                        s.results[i] = BuildTile(*s.geo, dx, dz, baseX + dx, baseZ + dz, true);
+                    }
                     s.results[i].seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count();
                 }
 
