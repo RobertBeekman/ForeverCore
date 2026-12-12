@@ -379,6 +379,7 @@ namespace
         int objectCells = 0;                                 // cells tagged "on an object"
         std::vector<Link> links;                             // jump and drop links starting in this tile
         int prunedLinks = 0;                                 // links marked as shortcuts (walking is about as short)
+        int unsafeLandings = 0;                              // jumps dropped: no safe ground around the landing
         double seconds = 0;
     };
 
@@ -963,6 +964,33 @@ namespace
                                     if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < back + 0.6f)
                                         break;
 
+                                    // Timing and lining up are never exact: measured link jumps (Anvilmar railing, run-up and
+                                    // close watch) landed 0.2 to 0.6 yards long and 0.4 to 0.5 to the side. A link is kept only
+                                    // when the ground around its landing, from 0.4 short to 0.8 long and 0.5 either side, is
+                                    // landing ground (not furniture or water) within half a yard of the landing's height.
+                                    {
+                                        float ux = px - tx, uz = pz - tz;
+                                        float const ul = std::sqrt(ux * ux + uz * uz);
+                                        if (ul > 0.01f)
+                                        {
+                                            ux /= ul;
+                                            uz /= ul;
+                                        }
+                                        bool safe = true;
+                                        for (float u = -0.4f; u <= 0.81f && safe; u += 0.2f)
+                                            for (float v = -0.5f; v <= 0.51f && safe; v += 0.25f)
+                                            {
+                                                float const qx = px + ux * u - uz * v, qz = pz + uz * u + ux * v;
+                                                if (std::isnan(floorAt(int(std::floor((qx - ox) / cs)), int(std::floor((qz - oz) / cs)), land, 0.5f, true)))
+                                                    safe = false;
+                                            }
+                                        if (!safe)
+                                        {
+                                            ++out.unsafeLandings;
+                                            break;
+                                        }
+                                    }
+
                                     Link link;
                                     link.a[0] = tx; link.a[1] = y0; link.a[2] = tz;
                                     link.b[0] = px; link.b[1] = land; link.b[2] = pz;
@@ -1304,7 +1332,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0, prunedLinks = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0, prunedLinks = 0, unsafeLandings = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -1318,6 +1346,7 @@ int main(int argc, char** argv)
             objectCells += r.objectCells;
             links += int(r.links.size());
             prunedLinks += r.prunedLinks;
+            unsafeLandings += r.unsafeLandings;
             for (auto const& k : r.links)
                 if ((k.kind & 3) == 2)
                 {
@@ -1388,7 +1417,7 @@ int main(int argc, char** argv)
         else
             std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
                 objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
-                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water, " + std::to_string(prunedLinks) + " hurry-only shortcuts)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
+                (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water, " + std::to_string(prunedLinks) + " hurry-only shortcuts, " + std::to_string(unsafeLandings) + " dropped for unsafe landings)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
     };
