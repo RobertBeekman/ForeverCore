@@ -60,7 +60,8 @@ namespace
     constexpr float StepHeight = 0.94f;
     constexpr float BodyRadius = 0.3055f;
     constexpr float MinBodyHeight = 1.0f;                 // the smallest playable body (gnome 1.056) fits
-    constexpr float LinkReach = 4.0f;                     // jump and drop links reach this far from the edge
+    constexpr float LinkReach = 8.0f;                     // jump and drop links reach this far from the edge (a running jump
+                                                          // down 2 yards lands about 7 yards out)
     constexpr float Margin = LinkReach + 1.5f;            // geometry gathered beyond a tile's edge
     constexpr float JumpPeak = 1.64f;                     // measured: a standing jump rises 1.64 yards
     constexpr float JumpAirtime = 0.825f;                 // and lands after 0.825 s on flat ground
@@ -668,14 +669,37 @@ namespace
                         float const x0 = ox + (x + 0.5f) * cs, z0 = oz + (z + 0.5f) * cs;
                         for (int d = 0; d < 8; ++d)
                         {
-                            // Only outward: the floor two cells on in this direction isn't one we'd just walk onto.
-                            if (!std::isnan(floorAt(x + dirs[d][0] * 2, z + dirs[d][1] * 2, y0, StepHeight, false)))
+                            // Only outward: the floor two cells on in this direction isn't ground we'd just walk onto (furniture and
+                            // railing tops don't count: they're jumped over).
+                            if (!std::isnan(floorAt(x + dirs[d][0] * 2, z + dirs[d][1] * 2, y0, StepHeight, true)))
                                 continue;
 
                             float const len = std::sqrt(float(dirs[d][0] * dirs[d][0] + dirs[d][1] * dirs[d][1]));
                             float const ux = dirs[d][0] / len, uz = dirs[d][1] / len;
-                            for (int mode = 0; mode < 2; ++mode)
+                            // Walk off from the edge; jump from the edge or after a run-up of up to 1.5 yards (a railing is jumped
+                            // from a step or two back, not from right against it).
+                            bool settled = false;
+                            for (int attempt = 0; attempt < 5 && !settled; ++attempt)
                             {
+                                int const mode = attempt == 0 ? 0 : 1;
+                                float const back = attempt == 0 ? 0.f : (attempt - 1) * 0.5f;
+                                float const tx = x0 - ux * back, tz = z0 - uz * back;
+                                {
+                                    // A yard of floor behind the take-off: not the top of a railing or a thin ledge, which is
+                                    // too small to stay in the run-time mesh.
+                                    float const rx = tx - ux * 1.f, rz = tz - uz * 1.f;
+                                    int const bx = int(std::floor((rx - ox) / cs)), bz = int(std::floor((rz - oz) / cs));
+                                    if (std::isnan(floorAt(bx, bz, y0, 0.3f, true)))
+                                        break;
+                                }
+
+                                if (back > 0.f)
+                                {
+                                    int const bx = int(std::floor((tx - ox) / cs)), bz = int(std::floor((tz - oz) / cs));
+                                    if (std::isnan(floorAt(bx, bz, y0, 0.3f, true)))
+                                        break;  // no floor for that run-up
+                                }
+
                                 float const vy = mode == 1 ? jumpSpeed : 0.f;
                                 float const dt = 0.5f * cs / RunSpeed;
                                 float prevFeet = y0;
@@ -684,9 +708,9 @@ namespace
                                 {
                                     float const dist = RunSpeed * t;
                                     float const feet = y0 + vy * t - 0.5f * g * t * t;
-                                    if (dist > LinkReach || feet < y0 - SafeFall)
+                                    if (dist > LinkReach + back || feet < y0 - SafeFall)
                                         break;
-                                    float const px = x0 + ux * dist, pz = z0 + uz * dist;
+                                    float const px = tx + ux * dist, pz = tz + uz * dist;
                                     // The body's centre and both sides.
                                     float top = std::numeric_limits<float>::quiet_NaN();
                                     for (float side : {0.f, -BodyRadius, BodyRadius})
@@ -706,7 +730,7 @@ namespace
                                     if (done)
                                         break;
                                     int const cx = int(std::floor((px - ox) / cs)), cz = int(std::floor((pz - oz) / cs));
-                                    if (std::isnan(floorAt(cx, cz, y0, StepHeight, false)))
+                                    if (std::isnan(floorAt(cx, cz, y0, StepHeight, true)))
                                         gap = true;
                                     if (std::isnan(top))
                                     {
@@ -720,25 +744,21 @@ namespace
                                     if (!falling || top > prevFeet + 0.05f || top < feet - 0.3f)
                                         break;
                                     float const land = floorAt(cx, cz, top, 2.f * ch, true);
-                                    if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < 0.6f)
+                                    if (std::isnan(land) || (std::fabs(land - y0) <= StepHeight && !gap) || dist < back + 0.6f)
                                         break;
 
                                     Link link;
-                                    link.a[0] = x0; link.a[1] = y0; link.a[2] = z0;
+                                    link.a[0] = tx; link.a[1] = y0; link.a[2] = tz;
                                     link.b[0] = px; link.b[1] = land; link.b[2] = pz;
                                     link.kind = uint8(mode);
                                     // One link per 1.5-yard start and landing bucket (and kind): edges are long.
                                     auto bucket = [](float v) { return uint64(int64(std::floor(v / 1.5f)) & 0xFFF); };
-                                    uint64 const key = bucket(x0) | bucket(z0) << 12 | bucket(y0) << 24 | bucket(px) << 36
+                                    uint64 const key = bucket(tx) | bucket(tz) << 12 | bucket(y0) << 24 | bucket(px) << 36
                                         | bucket(pz) << 48 | uint64(int64(std::floor(land / 1.5f)) & 0x7) << 60 | uint64(mode) << 63;
                                     if (seen.emplace(key, true).second)
                                         out.links.push_back(link);
+                                    settled = true;  // a duplicate of a link already made settles this direction too
                                 }
-
-                                // A walk-off that works needs no jump.
-                                if (mode == 0 && !out.links.empty() && out.links.back().a[0] == x0 && out.links.back().a[2] == z0
-                                    && out.links.back().a[1] == y0)
-                                    break;
                             }
                         }
                     }
