@@ -977,6 +977,25 @@ namespace
                 }
         }
 
+        // ORION_NAV_DUMP: this tile's jump and drop links near the point, for the 3D viewer (L <kind> start landing, WoW
+        // coordinates; kind 0 walk-off, 1 jump, 2 jump over water).
+        if (char const* dump = std::getenv("ORION_NAV_DUMP"))
+        {
+            float px, py, pr;
+            char base[512];
+            if (std::sscanf(dump, "%f %f %f %511s", &px, &py, &pr, base) == 4)
+            {
+                std::string text;
+                for (Link const& l : out.links)
+                    if ((l.a[2] - px) * (l.a[2] - px) + (l.a[0] - py) * (l.a[0] - py) <= pr * pr)
+                        text += Trinity::StringFormat("L {} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f}\n", unsigned(l.kind), l.a[2], l.a[0], l.a[1],
+                            l.b[2], l.b[0], l.b[1]);
+                if (!text.empty())
+                    if (auto f = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(Trinity::StringFormat("{}.l.{}_{}_{}_{}.txt", base, tileX, tileZ, dx, dz).c_str(), "w")))
+                        fputs(text.c_str(), f.get());
+            }
+        }
+
         // Height layers for the tile cache, compressed. Orion builds the polygons from them at run time, with live objects added.
         if (!orionBuildHeightfieldLayers(&ctx, *chf, border, minHeight, *lset))
         {

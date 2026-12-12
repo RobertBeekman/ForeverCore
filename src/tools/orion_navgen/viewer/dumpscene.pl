@@ -26,14 +26,33 @@ for my $file (glob("$base.g.*.txt")) {
     }
 }
 
+# DUMPSCENE_STEP=n keeps one floor cell in n along each axis (drawn n times larger), for big areas.
+my $step = $ENV{DUMPSCENE_STEP} || 1;
+my %kept;
 for my $file (glob("$base.f.*.txt")) {
-    open my $fh, '<', $file or die "$file: $!";
+    open my $fh, "<", $file or die "$file: $!";
     while (<$fh>) {
         my (undef, $x, $y, $z, $code, $size) = split;
+        if ($step > 1) {
+            my $g = $size * $step;
+            next if $kept{int($x / $g + 1e5) . "," . int($y / $g + 1e5) . "," . int($z / 0.5) . ",$code"}++;
+            $size = $g;
+        }
         my $c = $code - 1;
         my $kind = $c & 3;
         my $list = $kind == 1 ? 'floorWater' : $kind == 2 ? 'floorMagma' : ($c & 32) ? 'floorObject' : 'floorGround';
         push @{ $floors{$list} }, $x, $y, $z, $size;
+    }
+}
+
+# Jump and drop links: L <kind> start landing.
+my %links = map { $_ => [] } qw(linkDrop linkJump linkWater);
+for my $file (glob("$base.l.*.txt")) {
+    open my $fh, "<", $file or die "$file: $!";
+    while (<$fh>) {
+        my (undef, $kind, @v) = split;
+        next unless @v == 6;
+        push @{ $links{ $kind == 2 ? "linkWater" : $kind == 1 ? "linkJump" : "linkDrop" } }, @v;
     }
 }
 
@@ -49,6 +68,7 @@ $data .= "  title: '$titleJs', center: [$px, $py, $cz], radius: $radius,\n";
 $data .= "  markers: [" . join(",", map { "[" . join(",", @$_) . "]" } @marks) . "],\n";
 $data .= "  tris: {\n" . join(",\n", map { "    $_: [" . nums($tris{$_}) . "]" } sort keys %tris) . "\n  },\n";
 $data .= "  floors: {\n" . join(",\n", map { "    $_: [" . nums($floors{$_}) . "]" } sort keys %floors) . "\n  },\n";
+$data .= "  links: {\n" . join(",\n", map { "    $_: [" . nums($links{$_}) . "]" } sort keys %links) . "\n  },\n";
 $data .= "};\n";
 
 # A .html output gets the viewer with the scene inside it (one file to open anywhere); otherwise just the scene.js.

@@ -31,6 +31,9 @@ const layers = [
   { key: 'floorObject', name: 'Floor: on furniture', color: [0.95, 0.85, 0.25], alpha: 1, on: true, floor: true },
   { key: 'floorWater', name: 'Floor: swim', color: [0.2, 0.85, 0.95], alpha: 1, on: true, floor: true },
   { key: 'floorMagma', name: 'Floor: magma', color: [1, 0.3, 0.3], alpha: 1, on: true, floor: true },
+  { key: "linkDrop", name: "Drop (walk off)", color: [1, 0.6, 0.1], alpha: 1, on: true, link: true },
+  { key: "linkJump", name: "Jump", color: [0.95, 0.25, 0.35], alpha: 1, on: true, link: true },
+  { key: "linkWater", name: "Jump over water", color: [0.65, 0.85, 1], alpha: 1, on: true, link: true },
   { key: 'marker', name: 'Marker', color: [1, 0.2, 0.9], alpha: 1, on: true },
 ];
 
@@ -74,6 +77,27 @@ function squares(cells) {
   }
   return out;
 }
+// Links (6 numbers: start, landing) to arcs: a ribbon lying flat and one standing up (seen from any side), and an arrowhead at
+// the landing end. A jump rises about a yard and a half above the higher end; a walk-off barely rises.
+function arcs(list, jump) {
+  const out = [], w = 0.06, steps = 10;
+  for (let i = 0; i < list.length; i += 6) {
+    const a = list.slice(i, i + 3), b = list.slice(i + 3, i + 6);
+    const rise = jump ? 1.5 + Math.max(0, b[2] - a[2]) : 0.25;
+    const pt = t => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t + 4 * rise * t * (1 - t) + 0.1];
+    let dx = b[0] - a[0], dy = b[1] - a[1]; const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+    const sx = -dy * w, sy = dx * w;
+    for (let s = 0; s < steps; s++) {
+      const p = pt(s / steps), q = pt((s + 1) / steps);
+      out.push(p[0] - sx, p[1] - sy, p[2], q[0] - sx, q[1] - sy, q[2], q[0] + sx, q[1] + sy, q[2], p[0] - sx, p[1] - sy, p[2], q[0] + sx, q[1] + sy, q[2], p[0] + sx, p[1] + sy, p[2]);
+      out.push(p[0], p[1], p[2] - w, q[0], q[1], q[2] - w, q[0], q[1], q[2] + w, p[0], p[1], p[2] - w, q[0], q[1], q[2] + w, p[0], p[1], p[2] + w);
+    }
+    const e = pt(1), h = 0.45, k = 0.22;
+    out.push(e[0], e[1], e[2], e[0] - dx * h - dy * k, e[1] - dy * h + dx * k, e[2] + h * 0.6, e[0] - dx * h + dy * k, e[1] - dy * h - dx * k, e[2] + h * 0.6);
+    out.push(e[0], e[1], e[2], e[0] - dx * h, e[1] - dy * h, e[2] + h * 0.6 + k, e[0] - dx * h, e[1] - dy * h, e[2] + h * 0.6 - k);
+  }
+  return out;
+}
 function marker(m) {
   const [x, y, z] = m, s = 0.35, t = 2.5, out = [];
   const box = [[x - s, y - s, z], [x + s, y - s, z], [x + s, y + s, z], [x - s, y + s, z]];
@@ -86,6 +110,7 @@ for (const L of layers) {
   let tris = S.tris[L.key] || [];
   if (L.floor) tris = squares(S.floors[L.key] || []);
   if (L.key === 'marker') tris = (S.markers || []).flatMap(marker);
+  if (L.link) tris = arcs((S.links || {})[L.key] || [], L.key !== 'linkDrop');
   L.buf = buffers(tris);
   if (!L.buf.count) continue;
   const lab = document.createElement('label');
@@ -93,7 +118,7 @@ for (const L of layers) {
   cb.onchange = () => { L.on = cb.checked; draw(); };
   const sw = document.createElement('span'); sw.className = 'swatch';
   sw.style.background = `rgb(${L.color.map(c => c * 255 | 0)})`;
-  lab.append(cb, sw, `${L.name} (${L.floor ? L.buf.count / 6 + ' cells' : L.buf.count / 3 + ' tris'})`);
+  lab.append(cb, sw, `${L.name} (${L.floor ? L.buf.count / 6 + " cells" : L.link ? ((S.links[L.key] || []).length / 6) + " links" : L.buf.count / 3 + " tris"})`);
   panel.append(lab);
 }
 // Height cut: hides everything above it, to look into caves and buildings.
