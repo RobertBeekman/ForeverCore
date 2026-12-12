@@ -4,6 +4,7 @@
 
 #include "DB2FileSystemSource.h"
 #include "DB2LoadInfo.h"
+#include "DB2Structure.h"
 #include <cstdio>
 #include <exception>
 #include <string>
@@ -180,6 +181,101 @@ static int DumpFactions(std::string const& dir, char const* outPath)
     return 0;
 }
 
+// casts: spell, base cast time (ms), movement bits, for every spell with a cast time or a channel (SpellMisc, SpellCastTimes,
+// SpellInterrupts; difficulty 0 rows). Bits, following the server's Spell::CheckMovement: 1 the cast stops if we move (cast time
+// and the Movement interrupt flag), 2 channeled, 4 the channel stops if we move or turn. SpellID is a parent field (kept outside
+// the record), so these tables are read whole the way the server does, into its own structs.
+template <typename T>
+static std::vector<T const*> LoadWhole(std::string const& path, DB2LoadInfo const* info)
+{
+    auto* source = new DB2FileSystemSource(path);
+    auto* loader = new DB2FileLoader(); // kept alive: the rows point into its data
+    loader->Load(source, info);
+    uint32 size = 0;
+    char** index = nullptr;
+    char* data = loader->AutoProduceData(size, index);
+    loader->AutoProduceRecordCopies(size, index, data);
+    std::vector<T const*> rows;
+    for (uint32 i = 0; i < size; ++i)
+        if (index[i])
+            rows.push_back(reinterpret_cast<T const*>(index[i]));
+    return rows;
+}
+
+static int DumpCasts(std::string const& dir, char const* outPath)
+{
+    try
+    {
+        std::unordered_map<uint32, int32> castTimes;
+        for (auto const* r : LoadWhole<SpellCastTimesEntry>(dir + "/SpellCastTimes.db2", &SpellCastTimesLoadInfo::Instance))
+            castTimes[r->ID] = r->Base;
+        std::unordered_map<uint32, SpellInterruptsEntry const*> interrupts;
+        for (auto const* r : LoadWhole<SpellInterruptsEntry>(dir + "/SpellInterrupts.db2", &SpellInterruptsLoadInfo::Instance))
+            if (r->DifficultyID == 0)
+                interrupts[r->SpellID] = r;
+
+        FILE* out = std::fopen(outPath, "w");
+        if (!out)
+            return 2;
+        uint32 n = 0;
+        for (auto const* r : LoadWhole<SpellMiscEntry>(dir + "/SpellMisc.db2", &SpellMiscLoadInfo::Instance))
+        {
+            if (r->DifficultyID != 0)
+                continue;
+            auto ct = castTimes.find(r->CastingTimeIndex);
+            int32 castMs = ct == castTimes.end() ? 0 : ct->second;
+            bool channeled = (r->Attributes[1] & (0x4 | 0x40)) != 0; // SPELL_ATTR1_IS_CHANNELLED / IS_SELF_CHANNELLED
+            auto in = interrupts.find(r->SpellID);
+            uint32 bits = 0;
+            if (castMs > 0 && in != interrupts.end() && (in->second->InterruptFlags & 0x1)) // SpellInterruptFlags::Movement
+                bits |= 1;
+            if (channeled)
+            {
+                bits |= 2;
+                if (in != interrupts.end() && (in->second->ChannelInterruptFlags[0] & (0x8 | 0x10))) // Moving | Turning
+                    bits |= 4;
+            }
+            if (castMs <= 0 && !channeled)
+                continue;
+            std::fprintf(out, "%u\t%d\t%u\n", r->SpellID, castMs, bits);
+            ++n;
+        }
+        std::fclose(out);
+        std::printf("%u spells with a cast time or channel\n", n);
+        return 0;
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
+
+// mounts: mount id, the spell that summons it, mount type (Mount.db2), for Orion's action bar (a mount button holds the mount id).
+static int DumpMounts(std::string const& dir, char const* outPath)
+{
+    try
+    {
+        FILE* out = std::fopen(outPath, "w");
+        if (!out)
+            return 2;
+        uint32 n = 0;
+        ForEachRecord(dir + "/Mount.db2", &MountLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            std::fprintf(out, "%u\t%d\t%u\n", id, r.GetInt32("SourceSpellID"), unsigned(r.GetUInt16("MountTypeID")));
+            ++n;
+        });
+        std::fclose(out);
+        std::printf("%u mounts\n", n);
+        return 0;
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 3)
@@ -195,6 +291,10 @@ int main(int argc, char** argv)
         return DumpFactions(dir, argv[2]);
     if (argc >= 4 && std::string(argv[3]) == "locks")
         return DumpLocks(dir, argv[2]);
+    if (argc >= 4 && std::string(argv[3]) == "casts")
+        return DumpCasts(dir, argv[2]);
+    if (argc >= 4 && std::string(argv[3]) == "mounts")
+        return DumpMounts(dir, argv[2]);
 
     try
     {

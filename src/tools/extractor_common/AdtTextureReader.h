@@ -114,6 +114,10 @@ namespace Road::AdtTexture
 
         // How many subcells (out of 64) resolved to each layer.
         std::array<uint16, kMaxLayersPerMcnk> subcellsWonPerLayer{};
+
+        // The decoded 64x64 alpha map of every layer (layer 0's stays zero: it is the implicit base), kAlphaPixels bytes per
+        // layer, row by row. Only filled when the reader was asked to keep them (SetKeepAlphas), for Orion's fine road mask.
+        std::vector<uint8> alphas;
     };
 
     // -----------------------------------------------------------------------
@@ -155,6 +159,9 @@ namespace Road::AdtTexture
         void SetListfileMap(ListfileMap const* listfile) { _listfile = listfile; }
         ListfileMap const* GetListfileMap() const { return _listfile; }
 
+        // Keep every chunk's decoded alpha maps in McnkTextureSummary::alphas (off by default: 16 KB per chunk).
+        void SetKeepAlphas(bool keep) { _keepAlphas = keep; }
+
         // Reads (root.adt, tex0.adt) and produces a full summary.
         // FileDataIDs come from WDT.MAID; the caller is responsible for
         // looking them up via ReadWdtFlagsAndAdtIds.
@@ -172,6 +179,7 @@ namespace Road::AdtTexture
     private:
         std::shared_ptr<CASC::Storage const> _storage;
         ListfileMap const* _listfile = nullptr;
+        bool _keepAlphas = false;
     };
 
     // -----------------------------------------------------------------------

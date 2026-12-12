@@ -28,7 +28,13 @@ enum dtNodeFlags
 	DT_NODE_PARENT_DETACHED = 0x04, // parent of the node is not adjacent. Found using raycast.
 };
 
+// DT_LARGE_NODE_POOL (Orion's OrionNav only): 32-bit node indices, so a query may search more than 65535 nodes (a long route
+// that prefers roads explores more). Query internals only: nav mesh files are unaffected.
+#ifdef DT_LARGE_NODE_POOL
+typedef unsigned int dtNodeIndex;
+#else
 typedef unsigned short dtNodeIndex;
+#endif
 static const dtNodeIndex DT_NULL_IDX = (dtNodeIndex)~0;
 
 static const int DT_NODE_PARENT_BITS = 24;

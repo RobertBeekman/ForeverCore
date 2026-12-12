@@ -793,6 +793,13 @@ namespace Road::AdtTexture
                 if (m.nLayers > 0)
                     AggregateDominantLayer(m, alphas);
 
+                if (_keepAlphas && layersToProcess > 0)
+                {
+                    m.alphas.resize(std::size_t(layersToProcess) * kAlphaPixels);
+                    for (uint32 i = 0; i < layersToProcess; ++i)
+                        std::copy(alphas[i].begin(), alphas[i].end(), m.alphas.begin() + std::size_t(i) * kAlphaPixels);
+                }
+
                 ++mcnkSeqIdx;
                 return true;
             });

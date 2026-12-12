@@ -5,7 +5,8 @@ add_executable(item_db2_dump
 
 target_include_directories(item_db2_dump
   PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/server/game/DataStores)
+    ${CMAKE_SOURCE_DIR}/src/server/game/DataStores
+    ${CMAKE_SOURCE_DIR}/src/server/game/Miscellaneous)
 
 target_link_libraries(item_db2_dump
   PRIVATE

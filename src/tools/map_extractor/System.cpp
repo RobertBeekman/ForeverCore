@@ -111,6 +111,7 @@ enum Extract : uint8
 // Select data for extract
 int   CONF_extract = EXTRACT_ALL;
 bool  CONF_WaterOnly = false;          // -W 1: write only the exact water (.liq) files, no .map or road files
+bool  CONF_RoadFineOnly = false;       // -R 1: write only Orion's fine road masks (.rfine, needs -L), no .map or other files
 std::set<uint32> CONF_MapIds;          // -m 0,1: only these maps (empty: all)
 
 // This option allow limit minimum height to some value (Allow save some memory)
@@ -186,6 +187,7 @@ void Usage(char const* prg)
         "-c use remote casc\n"\
         "-r set remote casc region - standard: eu\n"\
         "-W 1 write only the exact water files (.liq), no .map or .road files\n"\
+        "-R 1 write only fine road masks (.rfine, about a yard per value; needs -L), no other files\n"\
         "-m only these map ids, comma separated (-m 0,1)\n"\
         "Example: %s -f 0 -i \"c:\\games\\game\"\n", prg, prg);
     exit(1);
@@ -280,6 +282,12 @@ void HandleArgs(int argc, char* arg[])
             case 'W':
                 if (c + 1 < argc)
                     CONF_WaterOnly = atoi(arg[c++ + 1]) != 0;
+                else
+                    Usage(arg[0]);
+                break;
+            case 'R':
+                if (c + 1 < argc)
+                    CONF_RoadFineOnly = atoi(arg[c++ + 1]) != 0;
                 else
                     Usage(arg[0]);
                 break;
@@ -545,6 +553,174 @@ static uint8 ExactLiquidKind(uint16 liquidType)
         case LIQUID_TYPE_SLIME: return 4;
         default: return 1;
     }
+}
+
+// Orion's fine road mask for one map tile, from the terrain's texture layers: how much road texture shows at each spot, 0..255,
+// on a 512 x 512 grid (about a yard per value). Each chunk's 64 x 64 alpha maps say how strongly each layer shows; layer 0 shows
+// wherever the others leave room. A layer is road when its texture's name says so (Road::IsRoadTexturePath, the listfile gives
+// the names). Values are the max of each 2 x 2 block of alpha samples.
+// File <map>_<y>_<x>.rfine (like the .map): "RFN1", map id, y, x, x0 and y0 (world X and Y of the grid's first corner: rows go
+// toward -X, columns toward -Y), step, size, then size * size bytes row by row. Written only when some road shows.
+// Returns the number of values at least half road, or -1 when the tile's textures couldn't be read.
+int WriteFineRoad(Road::AdtTexture::AdtTextureReader& reader, Road::AdtTexture::WdtFlags const& flags, uint32 mapId, uint32 y, uint32 x,
+    uint32 rootAdt, uint32 tex0Adt)
+{
+    auto summary = reader.ReadAdt(mapId, uint8(x), uint8(y), flags, rootAdt, tex0Adt);
+    if (!summary)
+        return -1;
+
+    constexpr std::size_t Alpha = Road::AdtTexture::kAlphaSidePixels;   // 64 per chunk side
+    constexpr std::size_t Full = 16 * Alpha;                            // 1024 per tile side
+    constexpr std::size_t Size = Full / 2;
+
+    // ORION_ROAD_PROBE="x y[;x y...]" (WoW coordinates): print every texture layer at those points and how strongly each shows.
+    if (char const* probe = std::getenv("ORION_ROAD_PROBE"))
+    {
+        constexpr float TileSize = 533.33333f;
+        float const tx0 = (32.f - float(y)) * TileSize, ty0 = (32.f - float(x)) * TileSize, px = TileSize / float(Full);
+        for (char const* p = probe; *p; )
+        {
+            char* end = nullptr;
+            float const wx = std::strtof(p, &end);
+            float const wy = std::strtof(end, &end);
+            p = *end == ';' ? end + 1 : end;
+            if (end == nullptr || (*end && *end != ';' && *p == *end))
+                break;
+            int const r = int((tx0 - wx) / px), c = int((ty0 - wy) / px);
+            if (r < 0 || c < 0 || r >= int(Full) || c >= int(Full))
+                continue;
+            auto const& m = summary->mcnks[(r / Alpha) * 16 + c / Alpha];
+            if (m.ix != c / Alpha || m.iy != r / Alpha)
+                printf("  probe %.1f %.1f: chunk index mismatch (%u,%u)\n", wx, wy, m.ix, m.iy);
+            std::size_t const pix = (r % Alpha) * Alpha + c % Alpha;
+            uint32 const layers = std::min<uint32>(m.nLayers, Road::AdtTexture::kMaxLayersPerMcnk);
+            int others = 0;
+            for (uint32 i = 1; i < layers; ++i)
+                others += m.alphas.empty() ? 0 : m.alphas[i * Road::AdtTexture::kAlphaPixels + pix];
+            printf("  probe %.1f %.1f (tile %02u_%02u chunk %u,%u):\n", wx, wy, y, x, m.ix, m.iy);
+            for (uint32 i = 0; i < layers; ++i)
+            {
+                int const a = i == 0 ? std::max(0, 255 - others) : (m.alphas.empty() ? 0 : m.alphas[i * Road::AdtTexture::kAlphaPixels + pix]);
+                printf("    layer %u %3d%% %s\n", i, a * 100 / 255, m.layers[i].textureBlp.c_str());
+            }
+        }
+    }
+    std::vector<uint8> grid(Size * Size, 0);
+    bool any = false;
+    for (auto const& m : summary->mcnks)
+    {
+        if (m.nLayers == 0 || m.alphas.empty())
+            continue;
+
+        uint32 const layers = std::min<uint32>(m.nLayers, Road::AdtTexture::kMaxLayersPerMcnk);
+        bool road[Road::AdtTexture::kMaxLayersPerMcnk] = {};
+        bool anyRoad = false;
+        // ORION_ROAD_EXTRA=<part>[,<part>...]: also count textures whose path contains one of these as road (for testing).
+        static std::vector<std::string> const extra = []
+        {
+            std::vector<std::string> parts;
+            if (char const* e = std::getenv("ORION_ROAD_EXTRA"))
+                for (std::string_view rest = e; !rest.empty(); )
+                {
+                    std::size_t const comma = rest.find(',');
+                    parts.emplace_back(rest.substr(0, comma));
+                    rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+                }
+            return parts;
+        }();
+        // ORION_ROAD_LIST=<file>: the road textures, one tileset path per line (the _s and _h variants count as their base), in
+        // place of the name classifier. Polestar's reviewed list (data/road-textures.json) is the source.
+        static std::set<std::string> const roadList = []
+        {
+            std::set<std::string> list;
+            if (char const* file = std::getenv("ORION_ROAD_LIST"))
+                if (FILE* f = fopen(file, "r"))
+                {
+                    char line[512];
+                    while (fgets(line, sizeof(line), f))
+                    {
+                        std::string s(line);
+                        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+                            s.pop_back();
+                        if (!s.empty())
+                            list.insert(s);
+                    }
+                    fclose(f);
+                }
+            return list;
+        }();
+        auto baseName = [](std::string s)
+        {
+            std::transform(s.begin(), s.end(), s.begin(), [](char ch) { return char(std::tolower(ch)); });
+            for (char const* suffix : { "_s.blp", "_h.blp" })
+                if (s.size() > 6 && s.compare(s.size() - 6, 6, suffix) == 0)
+                    s.replace(s.size() - 6, 6, ".blp");
+            return s;
+        };
+        for (uint32 i = 0; i < layers; ++i)
+        {
+            road[i] = roadList.empty() ? Road::IsRoadTexturePath(m.layers[i].textureBlp) : roadList.count(baseName(m.layers[i].textureBlp)) != 0;
+            for (std::string const& part : extra)
+                road[i] = road[i] || m.layers[i].textureBlp.find(part) != std::string::npos;
+            anyRoad |= road[i];
+        }
+
+        // ORION_ROAD_TEXTURES=<y>_<x>: list that tile's textures (once each) and whether they count as road.
+        if (char const* want = std::getenv("ORION_ROAD_TEXTURES"); want && Trinity::StringFormat("{:02}_{:02}", y, x) == want)
+        {
+            static std::set<std::string> seen;
+            for (uint32 i = 0; i < layers; ++i)
+                if (seen.insert(m.layers[i].textureBlp).second)
+                    printf("  texture %s %s\n", road[i] ? "ROAD" : "    ", m.layers[i].textureBlp.c_str());
+        }
+        if (!anyRoad)
+            continue;
+
+        for (std::size_t r = 0; r < Alpha; ++r)
+            for (std::size_t c = 0; c < Alpha; ++c)
+            {
+                std::size_t const p = r * Alpha + c;
+                int others = 0, weight = 0;
+                for (uint32 i = 1; i < layers; ++i)
+                {
+                    int const a = m.alphas[i * Road::AdtTexture::kAlphaPixels + p];
+                    others += a;
+                    if (road[i])
+                        weight += a;
+                }
+
+                if (road[0])
+                    weight += std::max(0, 255 - others);
+
+                weight = std::min(weight, 255);
+                if (weight == 0)
+                    continue;
+
+                std::size_t const gr = (m.iy * Alpha + r) / 2, gc = (m.ix * Alpha + c) / 2;
+                uint8& cell = grid[gr * Size + gc];
+                cell = std::max<uint8>(cell, uint8(weight));
+                any = true;
+            }
+    }
+
+    if (!any)
+        return 0;
+
+    constexpr float TileSize = 533.33333f;
+    float const x0 = (32.f - float(y)) * TileSize, y0 = (32.f - float(x)) * TileSize, step = TileSize / float(Size);
+    std::string const path = Trinity::StringFormat("{}/maps/{:04}_{:02}_{:02}.rfine", output_path.string(), mapId, y, x);
+    auto file = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(path.c_str(), "wb"));
+    if (!file)
+        return -1;
+
+    uint32 const header[4] = { 0x314E4652u /* "RFN1" */, mapId, y, x };
+    float const place[3] = { x0, y0, step };
+    uint32 const size = uint32(Size);
+    fwrite(header, sizeof(header), 1, file.get());
+    fwrite(place, sizeof(place), 1, file.get());
+    fwrite(&size, sizeof(size), 1, file.get());
+    fwrite(grid.data(), 1, grid.size(), file.get());
+    return int(std::count_if(grid.begin(), grid.end(), [](uint8 v) { return v >= 128; }));
 }
 
 static bool ExactLiquidVisualOnly(uint16 liquidType)
@@ -1339,6 +1515,25 @@ void ExtractMaps(uint32 build)
                     {
                         auto const& maidEntry =
                             maid->As<wdt_MAID>()->adt_files[y][x];
+                        if (CONF_RoadFineOnly)
+                        {
+                            uint32 const mphdFlags = mphd->As<wdt_MPHD>()->flags;
+                            Road::AdtTexture::WdtFlags wdtFlags;
+                            wdtFlags.adtHasBigAlpha        = (mphdFlags & 0x4)   != 0;
+                            wdtFlags.adtHasHeightTexturing = (mphdFlags & 0x80)  != 0;
+                            wdtFlags.wdtHasMaid            = true;
+                            Road::AdtTexture::AdtTextureReader fineReader(CascStorage);
+                            fineReader.SetListfileMap(&g_roadListfile);
+                            fineReader.SetKeepAlphas(true);
+                            int const roadCells = WriteFineRoad(fineReader, wdtFlags, map_ids[z].Id, y, x, maidEntry.rootADT, maidEntry.tex0ADT);
+                            if (roadCells < 0)
+                                printf("  road: tile %04u_%02u_%02u textures could not be read\n", map_ids[z].Id, y, x);
+                            else if (roadCells > 0)
+                                ++mapRoadFiles;
+                            existingTiles[y * WDT_MAP_SIZE + x] = true;
+                            continue;
+                        }
+
                         tileOk = ConvertADT(maidEntry.rootADT, map_ids[z].Name, outputFileName, y, x, build, ignoreDeepWater);
 
                         // Road-aware mmaps: write parallel .road file alongside

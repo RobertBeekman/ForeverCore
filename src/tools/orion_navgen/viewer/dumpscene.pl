@@ -9,7 +9,7 @@ $title //= 'orion_navgen';
 (my $titleJs = $title) =~ s/(['\\])/\\$1/g;
 
 my %tris = map { $_ => [] } qw(terrain building model water magma);
-my %floors = map { $_ => [] } qw(floorGround floorObject floorWater floorMagma);
+my %floors = map { $_ => [] } qw(floorGround floorRoad floorRoadCandidate floorObject floorWater floorMagma);
 my %seen;   # geometry is dumped once per map tile and overlaps at the edges
 my @zs;
 
@@ -24,6 +24,32 @@ for my $file (glob("$base.g.*.txt")) {
         push @{ $tris{$list} }, @v;
         push @zs, $v[2] if $list eq 'terrain';
     }
+}
+
+
+
+# DUMPSCENE_ROAD=<dir> (and DUMPSCENE_ROAD2=<dir>): the map extractor's -R 1 output; walkable floor cells where that road mask is
+# at least half road are drawn as road (ROAD2: as road candidate) instead of as plain floor. DUMPSCENE_MAP: the map id (0).
+my %roadFiles;
+sub roadAt {
+    my ($dir, $x, $y) = @_;
+    return 0 unless $dir;
+    my $map = $ENV{DUMPSCENE_MAP} || 0;
+    my ($ty, $tx) = (int(32 - $x / 533.33333), int(32 - $y / 533.33333));
+    my $file = sprintf("%s/maps/%04d_%02d_%02d.rfine", $dir, $map, $ty, $tx);
+    unless (exists $roadFiles{$file}) {
+        $roadFiles{$file} = undef;
+        if (open my $fh, '<:raw', $file) {
+            local $/; my $b = <$fh>;
+            my (undef, undef, undef, undef, $x0, $y0, $step, $n) = unpack('V4 f3 V', $b);
+            $roadFiles{$file} = [$x0, $y0, $step, $n, substr($b, 32)];
+        }
+    }
+    my $t = $roadFiles{$file} or return 0;
+    my ($x0, $y0, $step, $n, $grid) = @$t;
+    my ($r, $c) = (int(($x0 - $x) / $step), int(($y0 - $y) / $step));
+    return 0 if $r < 0 || $c < 0 || $r >= $n || $c >= $n;
+    return ord(substr($grid, $r * $n + $c, 1));
 }
 
 # DUMPSCENE_STEP=n keeps one floor cell in n along each axis (drawn n times larger), for big areas.
@@ -41,6 +67,9 @@ for my $file (glob("$base.f.*.txt")) {
         my $c = $code - 1;
         my $kind = $c & 3;
         my $list = $kind == 1 ? 'floorWater' : $kind == 2 ? 'floorMagma' : ($c & 32) ? 'floorObject' : 'floorGround';
+        $list = "floorRoad" if $list eq "floorGround" && ($c & 64);
+        $list = "floorRoad" if $list eq "floorGround" && roadAt($ENV{DUMPSCENE_ROAD}, $x, $y) >= 128;
+        $list = "floorRoadCandidate" if $list eq "floorGround" && roadAt($ENV{DUMPSCENE_ROAD2}, $x, $y) >= 128;
         push @{ $floors{$list} }, $x, $y, $z, $size;
     }
 }
@@ -99,4 +128,4 @@ print $js $data;
 close $js;
 printf "%s: %d terrain, %d building, %d model, %d water tris; %d floor cells\n", $out,
     map({ scalar(@{ $tris{$_} }) / 9 } qw(terrain building model water)),
-    (scalar(@{ $floors{floorGround} }) + scalar(@{ $floors{floorObject} }) + scalar(@{ $floors{floorWater} }) + scalar(@{ $floors{floorMagma} })) / 4;
+    (scalar(@{ $floors{floorGround} }) + scalar(@{ $floors{floorRoad} }) + scalar(@{ $floors{floorRoadCandidate} }) + scalar(@{ $floors{floorObject} }) + scalar(@{ $floors{floorWater} }) + scalar(@{ $floors{floorMagma} })) / 4;

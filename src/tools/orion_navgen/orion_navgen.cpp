@@ -256,6 +256,58 @@ namespace
     // Where the exact water files (.liq, from mapextractor -W 1) are: <input>/orion-water/maps. Set in main.
     std::string WaterDir;
 
+    // Where the fine road masks (.rfine, from mapextractor -R 1 with Polestar's road textures) are: <input>/orion-road/maps, and the
+    // map being built. Empty when there are none: no road is tagged.
+    std::string RoadDir;
+    uint32 RoadMapId = 0;
+
+    struct RoadTile { float x0 = 0, y0 = 0, step = 1; uint32 n = 0; std::vector<uint8> grid; };
+    std::mutex RoadMutex;
+    std::unordered_map<uint32, std::shared_ptr<RoadTile const>> RoadTiles;
+
+    // How much road the client paints at a point (WoW x, y): 0..255, road from 128. Map tiles' masks are loaded once, shared by the
+    // build threads.
+    int RoadAt(float x, float y)
+    {
+        int const ty = int(std::floor(32.f - x / 533.33333f)), tx = int(std::floor(32.f - y / 533.33333f));
+        if (RoadDir.empty() || ty < 0 || tx < 0 || ty > 63 || tx > 63)
+            return 0;
+        std::shared_ptr<RoadTile const> tile;
+        {
+            std::lock_guard l(RoadMutex);
+            auto found = RoadTiles.find(uint32(ty * 64 + tx));
+            if (found == RoadTiles.end())
+            {
+                std::shared_ptr<RoadTile> t;
+                std::string const path = Trinity::StringFormat("{}/{:04}_{:02}_{:02}.rfine", RoadDir, RoadMapId, ty, tx);
+                if (FILE* f = std::fopen(path.c_str(), "rb"))
+                {
+                    uint32 header[4];
+                    float place[3];
+                    uint32 n = 0;
+                    if (std::fread(header, sizeof(header), 1, f) == 1 && header[0] == 0x314E4652u && std::fread(place, sizeof(place), 1, f) == 1
+                        && std::fread(&n, sizeof(n), 1, f) == 1 && n > 0 && n <= 4096)
+                    {
+                        t = std::make_shared<RoadTile>();
+                        t->x0 = place[0], t->y0 = place[1], t->step = place[2], t->n = n;
+                        t->grid.resize(std::size_t(n) * n);
+                        if (std::fread(t->grid.data(), 1, t->grid.size(), f) != t->grid.size())
+                            t.reset();
+                    }
+                    std::fclose(f);
+                }
+                found = RoadTiles.emplace(uint32(ty * 64 + tx), t).first;
+            }
+            tile = found->second;
+        }
+        if (!tile)
+            return 0;
+        int const r = int((tile->x0 - x) / tile->step), c = int((tile->y0 - y) / tile->step);
+        if (r < 0 || c < 0 || r >= int(tile->n) || c >= int(tile->n))
+            return 0;
+        return tile->grid[std::size_t(r) * tile->n + std::size_t(c)];
+    }
+
     // Adds the exact water of a map tile and its 8 neighbours to the mesh: each water square from the client's map files with its
     // own four corner heights, every layer (a chunk can hold separate pools at different heights). Deep ocean is left out, as the
     // server's generator does. Returns false when the water files are missing.
@@ -391,6 +443,7 @@ namespace
         bool layersFailed = false;                           // too many regions for the layer builder at these cells
         bool coarsened = false;                              // a fine tile rebuilt with coarse cells after that
         int objectCells = 0;                                 // cells tagged "on an object"
+        int roadCells = 0;                                   // cells tagged road
         std::vector<Link> links;                             // jump and drop links starting in this tile
         int prunedLinks = 0;                                 // links marked as shortcuts (walking is about as short)
         int unsafeLandings = 0;                              // jumps dropped: no safe ground around the landing
@@ -794,6 +847,29 @@ namespace
                     }
                 }
         }
+
+        // Road: walkable ground outdoors and not on an object, where the client paints road (more than half): code + 64. Routes prefer
+        // it (OrionNav), as players keep to roads. Recast's own spans hold only 6 bits of area, so it goes on here, after them.
+        if (!RoadDir.empty())
+            for (int z = 0; z < chf->height; ++z)
+                for (int x = 0; x < chf->width; ++x)
+                {
+                    rcCompactCell const& cell = chf->cells[x + z * chf->width];
+                    for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                    {
+                        uint8 const area = chf->areas[i];
+                        if (area == RC_NULL_AREA)
+                            continue;
+                        int const code = area - 1;
+                        if ((code & 3) != KindGround || (code & (16 | 32 | 64)))
+                            continue;
+                        if (RoadAt(cfg.bmin[2] + (float(z) + 0.5f) * cs, cfg.bmin[0] + (float(x) + 0.5f) * cs) >= 128)
+                        {
+                            chf->areas[i] = uint8(area + 64);
+                            ++out.roadCells;
+                        }
+                    }
+                }
 
         if (char const* probe = std::getenv("ORION_NAV_PROBE"))
         {
@@ -1469,6 +1545,13 @@ int main(int argc, char** argv)
         return 4;
     }
 
+    // Roads come from the fine road masks; without them nothing is tagged road.
+    RoadMapId = mapId;
+    if (std::filesystem::exists(input + "/orion-road/maps"))
+        RoadDir = input + "/orion-road/maps";
+    else
+        std::printf("no road masks in %s/orion-road/maps (mapextractor -e 1 -R 1 -L <listfile>): no road tagged\n", input.c_str());
+
     MMAP::TerrainBuilder terrain(input, true);
     std::printf("map %u, %zu map tiles, %u threads\n", mapId, grids.size(), threads);
     auto start = std::chrono::steady_clock::now();
@@ -1522,7 +1605,7 @@ int main(int argc, char** argv)
         Slot& s = *slots[gi];
         int const tileX = grids[gi].first, tileY = grids[gi].second;
         uint32 count = 0;
-        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0, prunedLinks = 0, unsafeLandings = 0;
+        int tiles = 0, fine = 0, overflow = 0, objectCells = 0, roadCells = 0, tallTiles = 0, coarsened = 0, failed = 0, links = 0, waterLinks = 0, prunedLinks = 0, unsafeLandings = 0;
         long long bytes = 0;
         double cpu = 0, worst = 0;
         for (auto const& r : s.results)
@@ -1534,6 +1617,7 @@ int main(int argc, char** argv)
             coarsened += r.coarsened ? 1 : 0;
             failed += r.layersFailed ? 1 : 0;
             objectCells += r.objectCells;
+            roadCells += r.roadCells;
             links += int(r.links.size());
             prunedLinks += r.prunedLinks;
             unsafeLandings += r.unsafeLandings;
@@ -1605,8 +1689,8 @@ int main(int argc, char** argv)
         if (!hadGeometry)
             std::printf("[%02d,%02d] no geometry\n", tileX, tileY);
         else
-            std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
-                objectCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
+            std::printf("[%02d,%02d] %d tiles (%d fine), %u layers, %d object cells, %d road cells, %.1f MB, %.1fs%s%s\n", tileX, tileY, tiles, fine, count,
+                objectCells, roadCells, bytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - s.begin).count(),
                 (", " + std::to_string(links) + " links (" + std::to_string(waterLinks) + " over water, " + std::to_string(prunedLinks) + " hurry-only shortcuts, " + std::to_string(unsafeLandings) + " dropped for unsafe landings)") + (tallTiles ? (", " + std::to_string(tallTiles) + " steep tiles at 0.2 height steps") : std::string()).append(overflow ? ", " + std::to_string(overflow) + " LAYERS STILL TOO TALL" : "").append(coarsened ? ", " + std::to_string(coarsened) + " building tiles at coarse cells (too many regions)" : "").append(failed ? ", " + std::to_string(failed) + " TILES FAILED" : "").c_str(),
                 times ? (" (cpu " + std::to_string(int(cpu)) + "s, slowest tile " + std::to_string(int(worst * 100) / 100.0).substr(0, 4) + "s)").c_str() : "");
         std::fflush(stdout);
