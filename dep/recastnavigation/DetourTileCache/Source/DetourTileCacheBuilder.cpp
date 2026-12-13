@@ -100,8 +100,8 @@ void dtFreeTileCachePolyMesh(dtTileCacheAlloc* alloc, dtTileCachePolyMesh* lmesh
 struct dtLayerSweepSpan
 {
 	unsigned short ns;	// number samples
-	unsigned char id;	// region id
-	unsigned char nei;	// neighbour id
+	unsigned short id;	// region id
+	unsigned short nei;	// neighbour id
 };
 
 static const int DT_LAYER_MAX_NEIS = 16;
@@ -109,21 +109,22 @@ static const int DT_LAYER_MAX_NEIS = 16;
 struct dtLayerMonotoneRegion
 {
 	int area;
-	unsigned char neis[DT_LAYER_MAX_NEIS];
+	unsigned short neis[DT_LAYER_MAX_NEIS];
 	unsigned char nneis;
-	unsigned char regId;
+	unsigned short regId;
 	unsigned char areaId;
 };
 
 struct dtTempContour
 {
-	inline dtTempContour(unsigned char* vbuf, const int nvbuf,
+	inline dtTempContour(unsigned char* vbuf, unsigned short* nbuf, const int nvbuf,
 						 unsigned short* pbuf, const int npbuf) :
-		verts(vbuf), nverts(0), cverts(nvbuf),
+		verts(vbuf), nei(nbuf), nverts(0), cverts(nvbuf),
 		poly(pbuf), npoly(0), cpoly(npbuf) 
 	{
 	}
 	unsigned char* verts;
+	unsigned short* nei;	// the neighbour region (or portal/edge code) per vertex, at full width
 	int nverts;
 	int cverts;
 	unsigned short* poly;
@@ -140,10 +141,11 @@ inline bool overlapRangeExl(const unsigned short amin, const unsigned short amax
 	return (amin >= bmax || amax <= bmin) ? false : true;
 }
 
-static void addUniqueLast(unsigned char* a, unsigned char& an, unsigned char v)
+static void addUniqueLast(unsigned short* a, unsigned char& an, unsigned short v)
 {
 	const int n = (int)an;
 	if (n > 0 && a[n-1] == v) return;
+	if (n >= DT_LAYER_MAX_NEIS) return;	// Orion: was unchecked
 	a[an] = v;
 	an++;
 }
@@ -156,7 +158,7 @@ inline bool isConnected(const dtTileCacheLayer& layer,
 	return true;
 }
 
-static bool canMerge(unsigned char oldRegId, unsigned char newRegId, const dtLayerMonotoneRegion* regs, const int nregs)
+static bool canMerge(unsigned short oldRegId, unsigned short newRegId, const dtLayerMonotoneRegion* regs, const int nregs)
 {
 	int count = 0;
 	for (int i = 0; i < nregs; ++i)
@@ -183,7 +185,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 	const int w = (int)layer.header->width;
 	const int h = (int)layer.header->height;
 	
-	memset(layer.regs,0xff,sizeof(unsigned char)*w*h);
+	memset(layer.regs,0xff,sizeof(unsigned short)*w*h);
 	
 	const int nsweeps = w;
 	dtFixedArray<dtLayerSweepSpan> sweeps(alloc, nsweeps);
@@ -192,34 +194,37 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 	memset(sweeps,0,sizeof(dtLayerSweepSpan)*nsweeps);
 	
 	// Partition walkable area into monotone regions.
-	unsigned char prevCount[256];
-	unsigned char regId = 0;
+	// Orion: at most one region per cell, so w*h (at most 255*255) ids always fit below the 0xffff sentinel.
+	dtFixedArray<unsigned short> prevCount(alloc, w*h);
+	if (!prevCount)
+		return DT_FAILURE | DT_OUT_OF_MEMORY;
+	unsigned short regId = 0;
 	
 	for (int y = 0; y < h; ++y)
 	{
 		if (regId > 0)
-			memset(prevCount,0,sizeof(unsigned char)*regId);
-		unsigned char sweepId = 0;
+			memset(prevCount,0,sizeof(unsigned short)*regId);
+		unsigned short sweepId = 0;
 		
 		for (int x = 0; x < w; ++x)
 		{
 			const int idx = x + y*w;
 			if (layer.areas[idx] == DT_TILECACHE_NULL_AREA) continue;
 			
-			unsigned char sid = 0xff;
+			unsigned short sid = 0xffff;
 			
 			// -x
 			const int xidx = (x-1)+y*w;
 			if (x > 0 && isConnected(layer, idx, xidx, walkableClimb))
 			{
-				if (layer.regs[xidx] != 0xff)
+				if (layer.regs[xidx] != 0xffff)
 					sid = layer.regs[xidx];
 			}
 			
-			if (sid == 0xff)
+			if (sid == 0xffff)
 			{
 				sid = sweepId++;
-				sweeps[sid].nei = 0xff;
+				sweeps[sid].nei = 0xffff;
 				sweeps[sid].ns = 0;
 			}
 			
@@ -227,8 +232,8 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 			const int yidx = x+(y-1)*w;
 			if (y > 0 && isConnected(layer, idx, yidx, walkableClimb))
 			{
-				const unsigned char nr = layer.regs[yidx];
-				if (nr != 0xff)
+				const unsigned short nr = layer.regs[yidx];
+				if (nr != 0xffff)
 				{
 					// Set neighbour when first valid neighbour is encoutered.
 					if (sweeps[sid].ns == 0)
@@ -244,7 +249,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 					{
 						// This is hit if there is nore than one neighbour.
 						// Invalidate the neighbour.
-						sweeps[sid].nei = 0xff;
+						sweeps[sid].nei = 0xffff;
 					}
 				}
 			}
@@ -257,13 +262,13 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 		{
 			// If the neighbour is set and there is only one continuous connection to it,
 			// the sweep will be merged with the previous one, else new region is created.
-			if (sweeps[i].nei != 0xff && (unsigned short)prevCount[sweeps[i].nei] == sweeps[i].ns)
+			if (sweeps[i].nei != 0xffff && prevCount[sweeps[i].nei] == sweeps[i].ns)
 			{
 				sweeps[i].id = sweeps[i].nei;
 			}
 			else
 			{
-				if (regId == 255)
+				if (regId == 0xfffe)
 				{
 					// Region ID's overflow.
 					return DT_FAILURE | DT_BUFFER_TOO_SMALL;
@@ -276,7 +281,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 		for (int x = 0; x < w; ++x)
 		{
 			const int idx = x+y*w;
-			if (layer.regs[idx] != 0xff)
+			if (layer.regs[idx] != 0xffff)
 				layer.regs[idx] = sweeps[layer.regs[idx]].id;
 		}
 	}
@@ -289,7 +294,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 
 	memset(regs, 0, sizeof(dtLayerMonotoneRegion)*nregs);
 	for (int i = 0; i < nregs; ++i)
-		regs[i].regId = 0xff;
+		regs[i].regId = 0xffff;
 	
 	// Find region neighbours.
 	for (int y = 0; y < h; ++y)
@@ -297,8 +302,8 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 		for (int x = 0; x < w; ++x)
 		{
 			const int idx = x+y*w;
-			const unsigned char ri = layer.regs[idx];
-			if (ri == 0xff)
+			const unsigned short ri = layer.regs[idx];
+			if (ri == 0xffff)
 				continue;
 			
 			// Update area.
@@ -309,8 +314,8 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 			const int ymi = x+(y-1)*w;
 			if (y > 0 && isConnected(layer, idx, ymi, walkableClimb))
 			{
-				const unsigned char rai = layer.regs[ymi];
-				if (rai != 0xff && rai != ri)
+				const unsigned short rai = layer.regs[ymi];
+				if (rai != 0xffff && rai != ri)
 				{
 					addUniqueLast(regs[ri].neis, regs[ri].nneis, rai);
 					addUniqueLast(regs[rai].neis, regs[rai].nneis, ri);
@@ -320,7 +325,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 	}
 	
 	for (int i = 0; i < nregs; ++i)
-		regs[i].regId = (unsigned char)i;
+		regs[i].regId = (unsigned short)i;
 	
 	for (int i = 0; i < nregs; ++i)
 	{
@@ -330,7 +335,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 		int mergea = 0;
 		for (int j = 0; j < (int)reg.nneis; ++j)
 		{
-			const unsigned char nei = reg.neis[j];
+			const unsigned short nei = reg.neis[j];
 			dtLayerMonotoneRegion& regn = regs[nei];
 			if (reg.regId == regn.regId)
 				continue;
@@ -347,8 +352,8 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 		}
 		if (merge != -1)
 		{
-			const unsigned char oldId = reg.regId;
-			const unsigned char newId = regs[merge].regId;
+			const unsigned short oldId = reg.regId;
+			const unsigned short newId = regs[merge].regId;
 			for (int j = 0; j < nregs; ++j)
 				if (regs[j].regId == oldId)
 					regs[j].regId = newId;
@@ -356,13 +361,15 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 	}
 	
 	// Compact ids.
-	unsigned char remap[256];
-	memset(remap, 0, 256);
+	dtFixedArray<unsigned short> remap(alloc, nregs > 0 ? nregs : 1);
+	if (!remap)
+		return DT_FAILURE | DT_OUT_OF_MEMORY;
+	memset(remap, 0, sizeof(unsigned short)*(nregs > 0 ? nregs : 1));
 	// Find number of unique regions.
 	regId = 0;
 	for (int i = 0; i < nregs; ++i)
 		remap[regs[i].regId] = 1;
-	for (int i = 0; i < 256; ++i)
+	for (int i = 0; i < nregs; ++i)
 		if (remap[i])
 			remap[i] = regId++;
 	// Remap ids.
@@ -373,7 +380,7 @@ dtStatus dtBuildTileCacheRegions(dtTileCacheAlloc* alloc,
 	
 	for (int i = 0; i < w*h; ++i)
 	{
-		if (layer.regs[i] != 0xff)
+		if (layer.regs[i] != 0xffff)
 			layer.regs[i] = regs[layer.regs[i]].regId;
 	}
 	
@@ -389,7 +396,7 @@ static bool appendVertex(dtTempContour& cont, const int x, const int y, const in
 	{
 		unsigned char* pa = &cont.verts[(cont.nverts-2)*4];
 		unsigned char* pb = &cont.verts[(cont.nverts-1)*4];
-		if ((int)pb[3] == r)
+		if ((int)cont.nei[cont.nverts-1] == r)
 		{
 			if (pa[0] == pb[0] && (int)pb[0] == x)
 			{
@@ -417,13 +424,14 @@ static bool appendVertex(dtTempContour& cont, const int x, const int y, const in
 	v[1] = (unsigned char)y;
 	v[2] = (unsigned char)z;
 	v[3] = (unsigned char)r;
+	cont.nei[cont.nverts] = (unsigned short)r;
 	cont.nverts++;
 	
 	return true;
 }
 
 
-static unsigned char getNeighbourReg(dtTileCacheLayer& layer,
+static unsigned short getNeighbourReg(dtTileCacheLayer& layer,
 									 const int ax, const int ay, const int dir)
 {
 	const int w = (int)layer.header->width;
@@ -437,8 +445,8 @@ static unsigned char getNeighbourReg(dtTileCacheLayer& layer,
 	{
 		// No connection, return portal or hard edge.
 		if (portal & mask)
-			return 0xf8 + (unsigned char)dir;
-		return 0xff;
+			return 0xfff8 + (unsigned short)dir;
+		return 0xffff;
 	}
 	
 	const int bx = ax + getDirOffsetX(dir);
@@ -462,7 +470,7 @@ static bool walkContour(dtTileCacheLayer& layer, int x, int y, dtTempContour& co
 	for (int i = 0; i < 4; ++i)
 	{
 		const int dir = (i+3)&3;
-		unsigned char rn = getNeighbourReg(layer, x, y, dir);
+		unsigned short rn = getNeighbourReg(layer, x, y, dir);
 		if (rn != layer.regs[x+y*w])
 		{
 			startDir = dir;
@@ -478,7 +486,7 @@ static bool walkContour(dtTileCacheLayer& layer, int x, int y, dtTempContour& co
 	int iter = 0;
 	while (iter < maxIter)
 	{
-		unsigned char rn = getNeighbourReg(layer, x, y, dir);
+		unsigned short rn = getNeighbourReg(layer, x, y, dir);
 		
 		int nx = x;
 		int ny = y;
@@ -561,8 +569,8 @@ static void simplifyContour(dtTempContour& cont, const float maxError)
 	{
 		int j = (i+1) % cont.nverts;
 		// Check for start of a wall segment.
-		unsigned char ra = cont.verts[j*4+3];
-		unsigned char rb = cont.verts[i*4+3];
+		unsigned short ra = cont.nei[j];
+		unsigned short rb = cont.nei[i];
 		if (ra != rb)
 			cont.poly[cont.npoly++] = (unsigned short)i;
 	}
@@ -678,6 +686,7 @@ static void simplifyContour(dtTempContour& cont, const float maxError)
 		dst[1] = src[1];
 		dst[2] = src[2];
 		dst[3] = src[3];
+		cont.nei[cont.nverts] = cont.nei[cont.poly[j]];
 		cont.nverts++;
 	}
 }
@@ -694,7 +703,7 @@ static unsigned char getCornerHeight(dtTileCacheLayer& layer,
 	
 	unsigned char portal = 0xf;
 	unsigned char height = 0;
-	unsigned char preg = 0xff;
+	unsigned short preg = 0xffff;
 	bool allSameReg = true;
 	
 	for (int dz = -1; dz <= 0; ++dz)
@@ -711,7 +720,7 @@ static unsigned char getCornerHeight(dtTileCacheLayer& layer,
 				{
 					height = dtMax(height, (unsigned char)lh);
 					portal &= (layer.cons[idx] >> 4);
-					if (preg != 0xff && preg != layer.regs[idx])
+					if (preg != 0xffff && preg != layer.regs[idx])
 						allSameReg = false;
 					preg = layer.regs[idx]; 
 					n++;
@@ -763,7 +772,11 @@ dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 	if (!tempPoly)
 		return DT_FAILURE | DT_OUT_OF_MEMORY;
 
-	dtTempContour temp(tempVerts, maxTempVerts, tempPoly, maxTempVerts);
+	dtFixedArray<unsigned short> tempNei(alloc, maxTempVerts);
+	if (!tempNei)
+		return DT_FAILURE | DT_OUT_OF_MEMORY;
+
+	dtTempContour temp(tempVerts, tempNei, maxTempVerts, tempPoly, maxTempVerts);
 	
 	// Find contours.
 	for (int y = 0; y < h; ++y)
@@ -771,8 +784,8 @@ dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 		for (int x = 0; x < w; ++x)
 		{
 			const int idx = x+y*w;
-			const unsigned char ri = layer.regs[idx];
-			if (ri == 0xff)
+			const unsigned short ri = layer.regs[idx];
+			if (ri == 0xffff)
 				continue;
 			
 			dtTileCacheContour& cont = lcset.conts[ri];
@@ -805,7 +818,7 @@ dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 					unsigned char* dst = &cont.verts[j*4];
 					unsigned char* v = &temp.verts[j*4];
 					unsigned char* vn = &temp.verts[i*4];
-					unsigned char nei = vn[3]; // The neighbour reg is stored at segment vertex of a segment. 
+					unsigned short nei = temp.nei[i]; // The neighbour reg is stored at segment vertex of a segment. 
 					bool shouldRemove = false;
 					unsigned char lh = getCornerHeight(layer, (int)v[0], (int)v[1], (int)v[2],
 													   walkableClimb, shouldRemove);
@@ -816,8 +829,8 @@ dtStatus dtBuildTileCacheContours(dtTileCacheAlloc* alloc,
 					
 					// Store portal direction and remove status to the fourth component.
 					dst[3] = 0x0f;
-					if (nei != 0xff && nei >= 0xf8)
-						dst[3] = nei - 0xf8;
+					if (nei != 0xffff && nei >= 0xfff8)
+						dst[3] = (unsigned char)(nei - 0xfff8);
 					if (shouldRemove)
 						dst[3] |= 0x80;
 				}
@@ -2176,7 +2189,8 @@ dtStatus dtDecompressTileCacheLayer(dtTileCacheAlloc* alloc, dtTileCacheCompress
 	const int layerSize = dtAlign4(sizeof(dtTileCacheLayer));
 	const int headerSize = dtAlign4(sizeof(dtTileCacheLayerHeader));
 	const int gridSize = (int)compressedHeader->width * (int)compressedHeader->height;
-	const int bufferSize = layerSize + headerSize + gridSize*4;
+	const int regsOffset = dtAlign4(gridSize*3);
+	const int bufferSize = layerSize + headerSize + regsOffset + gridSize*(int)sizeof(unsigned short);
 	
 	unsigned char* buffer = (unsigned char*)alloc->alloc(bufferSize);
 	if (!buffer)
@@ -2204,7 +2218,7 @@ dtStatus dtDecompressTileCacheLayer(dtTileCacheAlloc* alloc, dtTileCacheCompress
 	layer->heights = grids;
 	layer->areas = grids + gridSize;
 	layer->cons = grids + gridSize*2;
-	layer->regs = grids + gridSize*3;
+	layer->regs = (unsigned short*)(grids + regsOffset);
 	
 	*layerOut = layer;
 	

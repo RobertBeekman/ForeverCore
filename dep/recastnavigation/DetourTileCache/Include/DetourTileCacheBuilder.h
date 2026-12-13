@@ -43,18 +43,18 @@ struct dtTileCacheLayerHeader
 struct dtTileCacheLayer
 {
 	dtTileCacheLayerHeader* header;
-	unsigned char regCount;					///< Region count.
+	unsigned short regCount;				///< Region count. (Orion: 16-bit region ids; 255 overflowed busy indoor layers.)
 	unsigned char* heights;
 	unsigned char* areas;
 	unsigned char* cons;
-	unsigned char* regs;
+	unsigned short* regs;
 };
 
 struct dtTileCacheContour
 {
 	int nverts;
 	unsigned char* verts;
-	unsigned char reg;
+	unsigned short reg;
 	unsigned char area;
 };
 

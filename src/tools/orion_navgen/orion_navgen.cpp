@@ -568,9 +568,26 @@ namespace
         if (!tris.empty())
             rcRasterizeTriangles(&ctx, mesh.solidVerts.data(), nv, tris.data(), areas.data(), int(tris.size() / 3), *solid, climb);
 
+        // ORION_NAV_PROBE: that column's solid spans after rasterizing and after each filter, to see where a floor goes.
+        auto probeSpans = [&](char const* stage)
+        {
+            char const* probe = std::getenv("ORION_NAV_PROBE");
+            float px, py;
+            if (!probe || std::sscanf(probe, "%f %f", &px, &py) != 2)
+                return;
+            int const ix = int((py - cfg.bmin[0]) / cs), iz = int((px - cfg.bmin[2]) / cs);
+            if (ix < border || iz < border || ix >= cfg.width - border || iz >= cfg.height - border)
+                return;
+            for (rcSpan const* sp = solid->spans[ix + iz * solid->width]; sp; sp = sp->next)
+                std::printf("probe %s span z %.2f..%.2f area %u\n", stage, cfg.bmin[1] + sp->smin * ch, cfg.bmin[1] + sp->smax * ch, unsigned(sp->area));
+        };
+        probeSpans("1-raster");
         rcFilterLowHangingWalkableObstacles(&ctx, climb, *solid);
+        probeSpans("2-lowhanging");
         rcFilterLedgeSpans(&ctx, minHeight, climb, *solid);
+        probeSpans("3-ledge");
         rcFilterWalkableLowHeightSpans(&ctx, minHeight, *solid);
+        probeSpans("4-lowheight");
 
         // Headroom is measured against terrain and buildings only, without liquid surfaces. The same field says indoor: a spot is
         // indoors when the first surface above it belongs to an indoor building group (Anvilmar's entrance floor is an exterior
@@ -870,6 +887,39 @@ namespace
                         }
                     }
                 }
+
+        // ORION_NAV_GRID="x y r z0 z1": a map of the tagged floor around a point, one character per cell: '.' no floor between z0 and
+        // z1, '#' walkable floor, 'o' floor on an object; rows from north to south, west on the left.
+        if (char const* grid = std::getenv("ORION_NAV_GRID"))
+        {
+            float gx, gy, gr, z0, z1;
+            if (std::sscanf(grid, "%f %f %f %f %f", &gx, &gy, &gr, &z0, &z1) == 5)
+                for (float wx = gx + gr; wx >= gx - gr; wx -= cs)
+                {
+                    std::string row;
+                    bool any = false;
+                    for (float wy = gy + gr; wy >= gy - gr; wy -= cs)
+                    {
+                        int const ix = int((wy - cfg.bmin[0]) / cs), iz = int((wx - cfg.bmin[2]) / cs);
+                        char c = ' ';
+                        if (ix >= border && iz >= border && ix < cfg.width - border && iz < cfg.height - border)
+                        {
+                            any = true;
+                            c = '.';
+                            rcCompactCell const& cell = chf->cells[ix + iz * chf->width];
+                            for (int i = int(cell.index), n = int(cell.index + cell.count); i < n; ++i)
+                            {
+                                float const z = cfg.bmin[1] + chf->spans[i].y * ch;
+                                if (z >= z0 && z <= z1 && chf->areas[i] != RC_NULL_AREA)
+                                    c = (chf->areas[i] - 1) & 32 ? 'o' : '#';
+                            }
+                        }
+                        row += c;
+                    }
+                    if (any)
+                        std::printf("grid %d,%d x %.2f %s\n", dx, dz, wx, row.c_str());
+                }
+        }
 
         if (char const* probe = std::getenv("ORION_NAV_PROBE"))
         {
