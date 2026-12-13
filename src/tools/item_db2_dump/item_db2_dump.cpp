@@ -276,6 +276,67 @@ static int DumpMounts(std::string const& dir, char const* outPath)
     }
 }
 
+// "equipfx" mode: one line per wearable item: id, name, required level, inventory type, quality, then its stat types
+// (s:<type>) and, for each item effect, t<trigger>:<spell>:<effect>/<aura>/<misc>/<points> per spell effect. Used once to pick
+// test items covering every kind of stat line; the bot doesn't read it.
+static int DumpEquipEffects(std::string const& dir, char const* outPath)
+{
+    try
+    {
+        std::unordered_map<uint32, std::vector<std::string>> spellEffects;
+        // The parent fields (an effect's spell, a link's item) aren't in the record data: load these whole, as the server does.
+        for (auto const* r : LoadWhole<SpellEffectEntry>(dir + "/SpellEffect.db2", &SpellEffectLoadInfo::Instance))
+        {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%d/%d/%d/%.0f", int(r->Effect), int(r->EffectAura), int(r->EffectMiscValue[0]), r->EffectBasePoints);
+            spellEffects[uint32(r->SpellID)].push_back(buf);
+        }
+        std::unordered_map<uint32, std::pair<int, int32>> effects; // item effect id -> trigger, spell
+        for (auto const* r : LoadWhole<ItemEffectEntry>(dir + "/ItemEffect.db2", &ItemEffectLoadInfo::Instance))
+            effects[r->ID] = { int(r->TriggerType), r->SpellID };
+        std::unordered_map<uint32, std::vector<uint32>> itemEffects;
+        for (auto const* r : LoadWhole<ItemXItemEffectEntry>(dir + "/ItemXItemEffect.db2", &ItemXItemEffectLoadInfo::Instance))
+            itemEffects[r->ItemID].push_back(uint32(r->ItemEffectID));
+
+        FILE* out = std::fopen(outPath, "w");
+        if (!out)
+            return 2;
+        uint32 n = 0;
+        ForEachRecord(dir + "/ItemSparse.db2", &ItemSparseLoadInfo::Instance, [&](uint32 id, DB2Record const& r)
+        {
+            int inv = int(int8(r.GetUInt8("InventoryType")));
+            if (inv <= 0 || inv == 18 || inv == 24 || inv == 27) // not worn, bags, ammo, quiver
+                return;
+            std::fprintf(out, "%u\t%s\t%d\t%d\t%d\t", id, r.GetString("Display"), int(int8(r.GetUInt8("RequiredLevel"))), inv,
+                int(int8(r.GetUInt8("OverallQualityID"))));
+            for (int k = 1; k <= 10; ++k)
+            {
+                int32 stat = r.GetInt32(("StatModifierBonusStat" + std::to_string(k)).c_str());
+                if (stat >= 0)
+                    std::fprintf(out, "s:%d ", stat);
+            }
+            for (uint32 e : itemEffects[id])
+            {
+                auto f = effects.find(e);
+                if (f == effects.end())
+                    continue;
+                for (std::string const& s : spellEffects[uint32(f->second.second)])
+                    std::fprintf(out, "t%d:%d:%s ", f->second.first, f->second.second, s.c_str());
+            }
+            std::fprintf(out, "\n");
+            ++n;
+        });
+        std::fclose(out);
+        std::printf("%u wearable items\n", n);
+    }
+    catch (std::exception const& e)
+    {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 3;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 3)
@@ -295,6 +356,8 @@ int main(int argc, char** argv)
         return DumpCasts(dir, argv[2]);
     if (argc >= 4 && std::string(argv[3]) == "mounts")
         return DumpMounts(dir, argv[2]);
+    if (argc >= 4 && std::string(argv[3]) == "equipfx")
+        return DumpEquipEffects(dir, argv[2]);
 
     try
     {
