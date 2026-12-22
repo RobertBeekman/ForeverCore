@@ -84,6 +84,27 @@ void WorldSession::HandleConfirmRespecWipeOpcode(WorldPackets::Talent::ConfirmRe
         return;
     }
 
+    // Classic 1.60: the Legacy trees reset (Player::ResetClassicLegacyTrees), at a class trainer of the player's class
+    if (confirmRespecWipe.RespecType == SPEC_RESET_LEGACY)
+    {
+        if (unit->GetCreatureTemplate()->trainer_class != _player->GetClass())
+            return;
+
+        uint32 const cost = _player->GetNextClassicLegacyResetCost();
+        if (!_player->HasEnoughMoney(uint64(cost)))
+            return; // silently return, client should display the error by itself
+
+        if (!_player->ResetClassicLegacyTrees(cost))
+        {
+            _player->SendRespecWipeConfirm(ObjectGuid::Empty, 0, SPEC_RESET_LEGACY);
+            return;
+        }
+
+        _player->ModifyMoney(-int64(cost));
+        unit->CastSpell(_player, 14867 /*SPELL_UNTALENT_VISUAL_EFFECT*/, true);
+        return;
+    }
+
     if (confirmRespecWipe.RespecType != SPEC_RESET_TALENTS)
     {
         TC_LOG_DEBUG("network", "WORLD: HandleConfirmRespecWipeOpcode - reset type {} is not implemented.", confirmRespecWipe.RespecType);

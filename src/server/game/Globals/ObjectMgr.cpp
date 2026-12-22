@@ -184,6 +184,34 @@ bool normalizePlayerName(std::string& name)
     return true;
 }
 
+// Classic 1.60: surnames follow the same casing as names: first letter upper case, every other letter lower case,
+// whatever the client sent ("mCdONALD" -> "Mcdonald"). Surrounding blanks are trimmed; a surname that is not valid
+// UTF-8 or is only blanks becomes empty (no surname)
+void normalizeSurname(std::string& surname)
+{
+    std::wstring tmp;
+    if (surname.empty() || !Utf8toWStr(surname, tmp))
+    {
+        surname.clear();
+        return;
+    }
+
+    static wchar_t const* const blanks = L" \t\u00A0\u200B\u200C\u200D\u200E\u200F\uFEFF";
+    std::wstring::size_type first = tmp.find_first_not_of(blanks);
+    if (first == std::wstring::npos)
+    {
+        surname.clear();
+        return;
+    }
+    tmp = tmp.substr(first, tmp.find_last_not_of(blanks) - first + 1);
+
+    wstrToLower(tmp);
+    tmp[0] = wcharToUpper(tmp[0]);
+
+    if (!WStrToUtf8(tmp, surname))
+        surname.clear();
+}
+
 // Extracts player and realm names delimited by -
 ExtendedPlayerName ExtractExtendedPlayerName(std::string const& name)
 {
@@ -665,8 +693,8 @@ void ObjectMgr::LoadCreatureClassicLevels()
         } while (cls->NextRow());
     }
 
-    //                                       0      1                  2                3                 4                  5
-    if (QueryResult stats = WorldDatabase.Query("SELECT entry, health_multiplier, mana_multiplier, armor_multiplier, damage_multiplier, damage_variance FROM creature_classic_stats"))
+    //                                       0      1                  2                3                 4                  5                6
+    if (QueryResult stats = WorldDatabase.Query("SELECT entry, health_multiplier, mana_multiplier, armor_multiplier, damage_multiplier, damage_variance, health_multiplier_forever FROM creature_classic_stats"))
     {
         do
         {
@@ -681,6 +709,7 @@ void ObjectMgr::LoadCreatureClassicLevels()
             creatureStats.ArmorMultiplier = fields[3].GetFloat();
             creatureStats.DamageMultiplier = fields[4].GetFloat();
             creatureStats.DamageVariance = fields[5].GetFloat();
+            creatureStats.HealthMultiplierForever = fields[6].GetFloat();
         } while (stats->NextRow());
     }
 
@@ -3352,6 +3381,10 @@ uint32 FillMaxDurability(uint32 itemClass, uint32 itemSubClass, uint32 inventory
     if (itemClass != ITEM_CLASS_ARMOR && itemClass != ITEM_CLASS_WEAPON)
         return 0;
 
+    // cosmetic armour never wears out (upstream TrinityCore d5316bc24; live Forever shows no durability on it)
+    if (itemClass == ITEM_CLASS_ARMOR && itemSubClass == ITEM_SUBCLASS_ARMOR_COSMETIC)
+        return 0;
+
     static float const qualityMultipliers[MAX_ITEM_QUALITY] =
     {
         0.92f, 0.92f, 0.92f, 1.11f, 1.32f, 1.61f, 0.0f, 0.0f
@@ -3661,7 +3694,8 @@ void ObjectMgr::LoadItemTemplates()
         itemTemplate.BasicData = db2Data;
         itemTemplate.ExtendedData = sparse;
 
-        itemTemplate.MaxDurability = FillMaxDurability(db2Data->ClassID, db2Data->SubclassID, sparse->InventoryType, sparse->OverallQualityID, sparse->ItemLevel);
+        itemTemplate.MaxDurability = itemTemplate.HasFlag(ITEM_FLAG2_NO_DURABILITY) ? 0 :
+            FillMaxDurability(db2Data->ClassID, db2Data->SubclassID, sparse->InventoryType, sparse->OverallQualityID, sparse->ItemLevel);
         itemTemplate.ScriptId = 0;
         // The pet food type is the client's own (Item.ItemPetFoodID, a row of ItemPetFood: 1 meat .. 8 raw fish); item_template_addon
         // only fills in an item the client gives none (idea from the Everlake core, GPL).

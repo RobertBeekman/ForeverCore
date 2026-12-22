@@ -30,10 +30,13 @@ namespace
 {
     enum ClassicIlluciaSpells : uint32
     {
+        // Spell ids as live Forever casts them (EG Link combat logs, 7 kills): Shadow Shock 17289, Silence 12528,
+        // Fear 12542, Curse of Agony 18671 and Dominate Mind 14515. The VMaNGOS ids 20603/15487/6215 never show there.
         SPELL_CURSEOFAGONY      = 18671,
-        SPELL_SHADOWSHOCK       = 20603,
-        SPELL_SILENCE           = 15487,
-        SPELL_FEAR              = 6215
+        SPELL_SHADOWSHOCK       = 17289,
+        SPELL_SILENCE           = 12528,
+        SPELL_FEAR              = 12542,
+        SPELL_DOMINATEMIND      = 14515
     };
 }
 
@@ -50,6 +53,7 @@ struct classic_boss_illucia_barov : public ScriptedAI
         _shadowShockTimer = 9000;
         _silenceTimer = 5000;
         _fearTimer = 30000;
+        _dominateMindTimer = 20000; // live: about once a fight; timer INFERRED from cast counts
     }
 
     void Reset() override
@@ -101,6 +105,16 @@ struct classic_boss_illucia_barov : public ScriptedAI
         }
         else
             _fearTimer -= diff;
+
+        if (_dominateMindTimer < diff)
+        {
+            // not on the main tank: a charmed tank would leave her free to hit the healer
+            if (Unit* target = SelectTarget(SelectTargetMethod::Random, 1, 0.0f, true))
+                DoCast(target, SPELL_DOMINATEMIND);
+            _dominateMindTimer = 30000;
+        }
+        else
+            _dominateMindTimer -= diff;
     }
 
 private:
@@ -108,6 +122,7 @@ private:
     uint32 _shadowShockTimer;
     uint32 _silenceTimer;
     uint32 _fearTimer;
+    uint32 _dominateMindTimer;
 };
 
 void AddSC_classic_boss_illucia_barov()

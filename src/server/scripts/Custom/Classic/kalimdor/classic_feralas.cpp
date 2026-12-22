@@ -470,7 +470,8 @@ struct classic_npc_captured_sprite_darter : public ScriptedAI
             return;
         }
 
-        if (me->GetVictim()->GetPowerType() == POWER_MANA)
+        Unit* victim = me->GetVictim();
+        if (victim && victim->GetPowerType() == POWER_MANA)
         {
             if (_manaBurnTimer < diff)
             {

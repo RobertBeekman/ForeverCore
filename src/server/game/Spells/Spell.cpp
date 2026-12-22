@@ -46,6 +46,7 @@
 #include "Log.h"
 #include "Loot.h"
 #include "LootMgr.h"
+#include "LossOfControl.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -1708,8 +1709,13 @@ void Spell::SelectImplicitDestDestTargets(SpellEffectInfo const& spellEffectInfo
         case TARGET_DEST_DEST:
             break;
         case TARGET_DEST_DEST_GROUND:
-            dest._position.m_positionZ = m_caster->GetMapHeight(dest._position.GetPositionX(), dest._position.GetPositionY(), dest._position.GetPositionZ());
+        {
+            // keep the original height when no ground is found below the destination
+            float groundZ = m_caster->GetMapHeight(dest._position.GetPositionX(), dest._position.GetPositionY(), dest._position.GetPositionZ());
+            if (groundZ > INVALID_HEIGHT)
+                dest._position.m_positionZ = groundZ;
             break;
+        }
         case TARGET_DEST_DEST_TARGET_TOWARDS_CASTER:
         {
             float dist = spellEffectInfo.CalcRadius(m_caster, targetIndex).Max;
@@ -3060,7 +3066,11 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
         {
             if (Unit* unitCaster = spell->m_caster->ToUnit())
             {
-                unitCaster->AtTargetAttacked(unit, spell->m_spellInfo->HasInitialAggro());
+                // A spell that only threatens on a miss (Pick Pocket, Mind Soothe, Soothe Animal) does not engage the target when it lands,
+                // here as in PreprocessTarget: a picked pocket put the mob in combat with the unseen rogue, so Sap then failed ("target is
+                // in combat") and the mob ran at the rogue from afar once Stealth ended (Discord 12-07, dmnyks).
+                if (!NoCombatOnHit(spell->m_spellInfo, MissCondition))
+                    unitCaster->AtTargetAttacked(unit, spell->m_spellInfo->HasInitialAggro());
 
                 if (spell->m_spellInfo->HasAttribute(SPELL_ATTR6_TAPS_IMMEDIATELY))
                     if (Creature* targetCreature = unit->ToCreature())
@@ -3277,6 +3287,13 @@ SpellMissInfo Spell::PreprocessSpellHit(Unit* unit, TargetInfo& hitInfo)
         else
             hitInfo.AuraDuration = Aura::CalcMaxDuration(m_spellInfo, origCaster, &m_powerCost);
 
+        // Classic: a passive aura put on by an item lasts while the item is worn, even if its spell has a duration. The Green Tower's
+        // equip spell 18097 (1% on being struck -> 17154) has a 30 s duration in the client data, so it fell off 30 s after equipping
+        // and the shield never procced again (row 681, greentower-1211 r2). vMaNGOS makes the same aura permanent (SpellAuraHolder,
+        // passive without a visual). 18097 is the only passive item spell with a set duration in the 1.60 data.
+        if (!m_castItemGUID.IsEmpty() && m_spellInfo->IsPassive() && hitInfo.AuraDuration > 0)
+            hitInfo.AuraDuration = -1;
+
         // unit is immune to aura if it was diminished to 0 duration
         if (!hitInfo.Positive && !unit->ApplyDiminishingToDuration(m_spellInfo, hitInfo.AuraDuration, origCaster, diminishLevel))
             if (std::all_of(std::begin(m_spellInfo->GetEffects()), std::end(m_spellInfo->GetEffects()), [](SpellEffectInfo const& effInfo) { return !effInfo.IsEffect() || effInfo.Effect == SPELL_EFFECT_APPLY_AURA; }))
@@ -3371,7 +3388,13 @@ void Spell::DoSpellEffectHit(Unit* unit, SpellEffectInfo const& spellEffectInfo,
                     }
 
                     if (refresh)
+                    {
                         hitInfo.HitAura->AddStaticApplication(unit, aura_effmask);
+                        // Classic 1.60: a refreshed crowd-control aura restarts the loss-of-control alert with its new time (a new
+                        // aura sends it from Unit::_ApplyAura; here the duration above already has diminishing returns in it)
+                        if (AuraApplication const* aurApp = hitInfo.HitAura->GetApplicationOfTarget(unit->GetGUID()))
+                            LossOfControl::SendAuraUpdate(aurApp, aurApp->GetEffectMask());
+                    }
                 }
             }
             else
@@ -6112,8 +6135,9 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
             if ((IsAutoRepeat() || m_spellInfo->CategoryId == 76) && !m_caster->ToUnit()->isAttackReady(RANGED_ATTACK))
                 return SPELL_FAILED_DONT_REPORT;
 
-            // Classic 1.60: Auto Shot waits for its half-second wind-up like it waits for the swing timer (queued, shot on a later update)
-            if (m_spellInfo->Id == ClassicAutoShot::SpellId && !m_caster->ToUnit()->IsClassicAutoShotWindupDone())
+            // Classic 1.60: Auto Shot and a wand's Shoot wait for their half-second wind-up like they wait for the swing timer (queued,
+            // shot on a later update)
+            if (ClassicAutoShot::HasWindup(m_spellInfo->Id) && !m_caster->ToUnit()->IsClassicAutoShotWindupDone(m_spellInfo->Id))
                 return SPELL_FAILED_DONT_REPORT;
         }
     }
@@ -6139,8 +6163,16 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
     if (m_caster->GetTypeId() == TYPEID_PLAYER && VMAP::VMapFactory::createOrGetVMapManager()->isLineOfSightCalcEnabled())
     {
+        // Classic.ShapeshiftIndoorsRules: default 1 (enabled/restrict) keeps Vanilla behaviour,
+        // shapeshift forms are refused indoors; 0 allows them indoors
+        bool const allowShapeshiftIndoors = !sWorld->getBoolConfig(CONFIG_CLASSIC_SHAPESHIFT_INDOORS_RULES);
+        // Shapeshift spells either apply SPELL_AURA_MOD_SHAPESHIFT directly (Bear Form, Cat Form, …)
+        // or are dummy spells like Travel Form (783) that carry stance requirements instead
+        bool const isShapeshiftSpell = m_spellInfo->HasAura(SPELL_AURA_MOD_SHAPESHIFT) ||
+            (m_spellInfo->Stances | m_spellInfo->StancesNot) != 0;
         if (m_spellInfo->HasAttribute(SPELL_ATTR0_ONLY_OUTDOORS) &&
-            !m_caster->IsOutdoors())
+            !m_caster->IsOutdoors() &&
+            !(allowShapeshiftIndoors && isShapeshiftSpell))
             return SPELL_FAILED_ONLY_OUTDOORS;
 
         if (m_spellInfo->HasAttribute(SPELL_ATTR0_ONLY_INDOORS) &&
@@ -6321,9 +6353,16 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
     }
 
     // Check for line of sight for spells with dest
+    // A game object that needs no line of sight skips it here too, as it does for a unit target above and per target in CheckEffectTarget:
+    // an object has no height, so its ray runs along the floor, and on a cave or building floor (vmap) that ray hits the floor. Hunter traps
+    // in Razorfen Kraul went off and vanished without casting their blast (Explosive Trap 14315 takes the triggering unit's spot as dest).
     if (m_targets.HasDst())
-        if (!IsWithinLOS(m_caster, *m_targets.GetDstPos(), VMAP::ModelIgnoreFlags::M2))
-            return SPELL_FAILED_LINE_OF_SIGHT;
+    {
+        GameObject const* gobCaster = m_caster->ToGameObject();
+        if (!gobCaster || gobCaster->GetGOInfo()->GetRequireLOS())
+            if (!IsWithinLOS(m_caster, *m_targets.GetDstPos(), VMAP::ModelIgnoreFlags::M2))
+                return SPELL_FAILED_LINE_OF_SIGHT;
+    }
 
     // check pet presence
     if (Unit* unitCaster = m_caster->ToUnit())
@@ -6718,8 +6757,12 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                     return SPELL_FAILED_TARGET_UNSKINNABLE;
 
                 Creature* creature = m_targets.GetUnitTarget()->ToCreature();
-                Loot* loot = creature->GetLootForPlayer(m_caster->ToPlayer());
-                if (loot && (!loot->isLooted() || loot->loot_type == LOOT_SKINNING))
+                Player* skinner = m_caster->ToPlayer();
+                Loot* loot = creature->GetLootForPlayer(skinner);
+                // Loot only bots may take (a party bot's own quest drop, a world bot's kill it never looted) does not hold up a player's
+                // skinning; once skinned, that loot is gone as with any skinned corpse. A bot skinning still waits for every share.
+                bool const skinnerIsBot = skinner->GetSession() && skinner->GetSession()->IsBot();
+                if (loot && (loot->loot_type == LOOT_SKINNING || !(skinnerIsBot ? loot->isLooted() : loot->IsLootedExceptBotShares())))
                     return SPELL_FAILED_TARGET_NOT_LOOTED;
 
                 break;
@@ -6850,7 +6893,8 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                 {
                     if (unitCaster->GetTypeId() == TYPEID_PLAYER)
                     {
-                        if (strict)                         //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
+                        // the pet stun (32752) is not in the 1.60.1 client data: only cast it on a build that has it
+                        if (strict && sSpellMgr->GetSpellInfo(PET_SUMMONING_DISORIENTATION, DIFFICULTY_NONE)) //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
                             if (Pet* pet = unitCaster->ToPlayer()->GetPet())
                                 pet->CastSpell(pet, PET_SUMMONING_DISORIENTATION, CastSpellExtraArgs(TRIGGERED_FULL_MASK)
                                     .SetOriginalCaster(pet->GetGUID())
@@ -6939,6 +6983,10 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
                 if (target->HasSummonPending())
                     return SPELL_FAILED_SUMMON_PENDING;
+
+                for (AreaTableEntry const* area = sAreaTableStore.LookupEntry(m_caster->GetAreaId()); area; area = sAreaTableStore.LookupEntry(area->ParentAreaID))
+                    if (area->GetFlags().HasFlag(AreaFlags::NoPlayerSummoning))
+                        return SPELL_FAILED_NOT_HERE;
 
                 // check if our map is dungeon
                 if (InstanceMap const* map = m_caster->GetMap()->ToInstanceMap())

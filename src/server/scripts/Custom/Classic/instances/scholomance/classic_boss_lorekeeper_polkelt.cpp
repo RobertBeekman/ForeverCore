@@ -30,7 +30,7 @@ namespace
 {
     enum ClassicPolkeltSpells : uint32
     {
-        SPELL_VOLATILEINFECTION      = 24928,
+        SPELL_VOLATILEINFECTION      = 18149, // live Forever id (EG Link combat logs, 8 kills); 24928 never shows there
         SPELL_DARKPLAGUE_AURA        = 12038,
         SPELL_CORROSIVEACID          = 8245,
         SPELL_NOXIOUSCATALYST        = 18151

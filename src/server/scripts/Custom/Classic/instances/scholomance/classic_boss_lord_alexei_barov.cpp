@@ -16,7 +16,8 @@
  */
 
 // Classic 1.60 port of VMaNGOS src/scripts/eastern_kingdoms/western_plaguelands/scholomance/boss_lord_alexei_barov.cpp
-// (ScriptDev2 lineage, GPL-2). Aura applied/defined in database.
+// (ScriptDev2 lineage, GPL-2). Unholy Aura (17467) comes from creature_template_addon.
+// Live Forever kills show only Veil of Shadow and Unholy Aura; Immolate is never cast there.
 
 #include "ScriptMgr.h"
 #include "Creature.h"
@@ -30,7 +31,6 @@ namespace
 {
     enum ClassicAlexeiSpells : uint32
     {
-        SPELL_IMMOLATE             = 15570,
         SPELL_VEILOFSHADOW         = 17820
     };
 }
@@ -44,7 +44,6 @@ struct classic_boss_lord_alexei_barov : public ScriptedAI
 
     void Initialize()
     {
-        _immolateTimer = 7000;
         _veilOfShadowTimer = 15000;
     }
 
@@ -65,16 +64,6 @@ struct classic_boss_lord_alexei_barov : public ScriptedAI
         if (!UpdateVictim())
             return;
 
-        if (_immolateTimer < diff)
-        {
-            if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
-                DoCast(target, SPELL_IMMOLATE);
-
-            _immolateTimer = 12000;
-        }
-        else
-            _immolateTimer -= diff;
-
         if (_veilOfShadowTimer < diff)
         {
             DoCastVictim(SPELL_VEILOFSHADOW);
@@ -85,7 +74,6 @@ struct classic_boss_lord_alexei_barov : public ScriptedAI
     }
 
 private:
-    uint32 _immolateTimer;
     uint32 _veilOfShadowTimer;
 };
 

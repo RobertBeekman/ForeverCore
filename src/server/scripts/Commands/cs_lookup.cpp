@@ -1322,18 +1322,20 @@ public:
 
         uint32 counter = 0;
         uint32 maxResults = sWorld->getIntConfig(CONFIG_MAX_RESULTS_LOOKUP_COMMANDS);
-        LocaleConstant locale = handler->GetSessionDbcLocale();
 
         // search in Map.dbc
         for (uint32 id = 0; id < sMapStore.GetNumRows(); id++)
         {
             if (MapEntry const* mapInfo = sMapStore.LookupEntry(id))
             {
+                // the locale starts over for every map: a map that matched in no locale left it at TOTAL_LOCALES, so every
+                // later map read MapName[TOTAL_LOCALES] and nothing after the first miss was found (console listed everything)
+                LocaleConstant locale = handler->GetSessionDbcLocale();
                 std::string name = mapInfo->MapName[locale];
                 if (name.empty())
                     continue;
 
-                if (!Utf8FitTo(name, wNamePart) && handler->GetSession())
+                if (!Utf8FitTo(name, wNamePart))
                 {
                     locale = LOCALE_enUS;
                     for (; locale < TOTAL_LOCALES; locale = LocaleConstant(locale + 1))

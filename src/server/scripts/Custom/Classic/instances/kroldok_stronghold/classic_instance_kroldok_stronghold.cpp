@@ -84,7 +84,8 @@ enum ClassicKroldokSpells : uint32
     SPELL_KDS_KNOCKDOWN = 11428,        // Grox
     SPELL_KDS_BLOODLUST = 21049,        // Grox
     SPELL_KDS_STRIKE = 12057,           // Zarmok, Ashka
-    SPELL_KDS_RENDING_WHIRL = 1280011,  // Zarmok: damage and a bleed around him
+    SPELL_KDS_RENDING_WHIRL = 1296130,  // Zarmok: charges his target, then Rending Whirl (1280011, damage and a bleed
+                                        // around him) on arrival; live logs show both, one each time
     SPELL_KDS_ZARMOK_ENRAGE = 8599,
     SPELL_KDS_BATTLE_SHOUT = 9128,      // Ashka
     SPELL_KDS_COMMAND_KILL = 1282076,   // Ashka: live dummy, the wolves' attack is ours
@@ -92,6 +93,7 @@ enum ClassicKroldokSpells : uint32
     SPELL_KDS_CONVERT = 1280259,        // Nar'gurk: control of a player's mind
     SPELL_KDS_MORTAL_STRIKE = 16856,    // Toof
     SPELL_KDS_DEMORALIZING_SHOUT = 16244, // Toof
+    SPELL_KDS_THUNDERCLAP = 15548,      // Toof (live logs: once a kill)
     SPELL_KDS_CRUSHING_SLAM = 1282397,  // damage and knock back where Mugg lands
     SPELL_KDS_MUGGS_FURY = 1282386,
     SPELL_KDS_SET_OF_MACES = 1282393,
@@ -227,12 +229,13 @@ struct classic_boss_kds_grox : public KdsTimedBossAI
         { SPELL_KDS_BLOODLUST, false, 15s, 45s, 50s } }) { }
 };
 
-// Twilight Commander Zarmok: Strike on the tank, Rending Whirl (damage and a bleed around him), and Enrage when he gets low.
+// Twilight Commander Zarmok: Strike on the tank, Rending Whirl (a charge, then damage and a bleed around him), and Enrage
+// when he gets low.
 struct classic_boss_kds_zarmok : public KdsTimedBossAI
 {
     classic_boss_kds_zarmok(Creature* creature) : KdsTimedBossAI(creature, {
         { SPELL_KDS_STRIKE, true, 6s, 30s, 35s },
-        { SPELL_KDS_RENDING_WHIRL, false, 15s, 35s, 40s } }) { }
+        { SPELL_KDS_RENDING_WHIRL, true, 15s, 35s, 40s } }) { }
 
     void Reset() override
     {
@@ -353,12 +356,14 @@ private:
     EventMap _events;
 };
 
-// Bossman Toof (on the way to Mugg, no encounter of his own): Mortal Strike and Demoralizing Shout, and his shamans join him.
+// Bossman Toof (on the way to Mugg, no encounter of his own): Mortal Strike, Demoralizing Shout and Thunderclap (all three in the
+// live logs; Thunderclap timer INFERRED), and his shamans join him.
 struct classic_boss_kds_toof : public KdsTimedBossAI
 {
     classic_boss_kds_toof(Creature* creature) : KdsTimedBossAI(creature, {
         { SPELL_KDS_MORTAL_STRIKE, true, 5s, 15s, 20s },
-        { SPELL_KDS_DEMORALIZING_SHOUT, false, 2s, 25s, 30s } }) { }
+        { SPELL_KDS_DEMORALIZING_SHOUT, false, 2s, 25s, 30s },
+        { SPELL_KDS_THUNDERCLAP, false, 8s, 25s, 30s } }) { }
 
     void JustEngagedWith(Unit* who) override
     {

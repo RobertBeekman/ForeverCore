@@ -78,7 +78,8 @@ uint32 Authentication::HandleLogon(Session* session, ClientBuild::Program::Id pr
 }
 
 uint32 Authentication::HandleVerifyAuthToken(Session* session, std::string_view authToken,
-    std::function<void(uint32)> sendResponse, std::function<void(AccountInfo const*, std::string_view)> sendLogonComplete)
+    std::function<void(uint32)> sendResponse, std::function<void(AccountInfo const*, std::string_view)> sendLogonComplete,
+    std::function<void()> askForWebLogin)
 {
     // one login in flight per connection: a client repeating the logon request queued a new chain of login database queries for each
     // one, and a connection that is already logged in has nothing to log in again
@@ -99,19 +100,24 @@ uint32 Authentication::HandleVerifyAuthToken(Session* session, std::string_view 
     stmt->setString(0, authToken);
 
     std::shared_ptr<AccountInfo> accountInfo = std::make_shared<AccountInfo>();
-    session->QueueQuery(LoginDatabase.AsyncQuery(stmt).WithChainingPreparedCallback([accountInfo, sendResponse](QueryCallback& callback, PreparedQueryResult result)
+    session->QueueQuery(LoginDatabase.AsyncQuery(stmt).WithChainingPreparedCallback([session, accountInfo, sendResponse, askForWebLogin](QueryCallback& callback, PreparedQueryResult result)
     {
-        if (!result)
+        // a cached token from another server, from before the login database was installed again, or one past its time: the client
+        // asks for the login page itself only when the logon is answered with one (as for a client without a cached token); a failed
+        // logon instead ends at BLZ51900003 (ERROR_DENIED) or ERROR_TIMED_OUT and the client keeps sending the same token
+        bool const known = bool(result);
+        if (known)
+            accountInfo->LoadResult(result);
+        if (!known || accountInfo->LoginTicketExpiry < time(nullptr))
         {
-            sendResponse(ERROR_DENIED);
-            return;
-        }
-
-        accountInfo->LoadResult(result);
-
-        if (accountInfo->LoginTicketExpiry < time(nullptr))
-        {
-            sendResponse(ERROR_TIMED_OUT);
+            if (askForWebLogin)
+            {
+                TC_LOG_INFO("session", "{} cached login token {}, sending the login page", session->GetClientInfo(), known ? "expired" : "is not known here");
+                askForWebLogin();
+                sendResponse(ERROR_OK);
+                return;
+            }
+            sendResponse(known ? ERROR_TIMED_OUT : ERROR_DENIED);
             return;
         }
 
@@ -251,16 +257,21 @@ uint32 Authentication::HandleLogon(authentication::v1::LogonRequest const* reque
     if (result == ERROR_OK)
     {
         if (request->has_cached_web_credentials())
-            return HandleVerifyWebCredentials(request->cached_web_credentials(), continuation);
+            return HandleVerifyWebCredentials(request->cached_web_credentials(), continuation, true);
 
-        challenge::v1::ChallengeExternalRequest externalChallenge;
-        externalChallenge.set_payload_type("web_auth_url");
-        externalChallenge.set_payload(Trinity::StringFormat("http{}://{}:{}/bnetserver/login/", !SslContext::UsesDevWildcardCertificate() ? "s" : "",
-            sLoginService.GetHostnameForClient(_session->GetRemoteIpAddress()), sLoginService.GetPort()));
-        Service<challenge::v1::ChallengeListener>(_session).OnExternalChallenge(&externalChallenge);
+        SendWebLoginChallenge();
     }
 
     return result;
+}
+
+void Authentication::SendWebLoginChallenge()
+{
+    challenge::v1::ChallengeExternalRequest externalChallenge;
+    externalChallenge.set_payload_type("web_auth_url");
+    externalChallenge.set_payload(Trinity::StringFormat("http{}://{}:{}/bnetserver/login/", !SslContext::UsesDevWildcardCertificate() ? "s" : "",
+        sLoginService.GetHostnameForClient(_session->GetRemoteIpAddress()), sLoginService.GetPort()));
+    Service<challenge::v1::ChallengeListener>(_session).OnExternalChallenge(&externalChallenge);
 }
 
 uint32 Authentication::HandleVerifyWebCredentials(authentication::v1::VerifyWebCredentialsRequest const* request, NoData* /*response*/, std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation)
@@ -272,7 +283,7 @@ uint32 Authentication::HandleVerifyWebCredentials(authentication::v1::VerifyWebC
 }
 
 uint32 Authentication::HandleVerifyWebCredentials(std::string_view webCredentials,
-    std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation)
+    std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation, bool cached)
 {
     return Shared::Authentication::HandleVerifyAuthToken(_session, webCredentials, [session = _session, continuation = std::move(continuation)](uint32 result) mutable
     {
@@ -303,7 +314,8 @@ uint32 Authentication::HandleVerifyWebCredentials(std::string_view webCredential
         logonResult.set_session_key(k.data(), 64);
 
         Service<authentication::v1::AuthenticationListener>(session).OnLogonComplete(&logonResult);
-    });
+    },
+    cached ? std::function<void()>([session = _session] { Authentication(session).SendWebLoginChallenge(); }) : nullptr);
 }
 
 uint32 Authentication::HandleGenerateWebCredentials(authentication::v1::GenerateWebCredentialsRequest const* /*request*/, authentication::v1::GenerateWebCredentialsResponse* /*response*/, std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation)
@@ -348,16 +360,21 @@ uint32 Authentication::HandleLogon(authentication::v2::client::LogonRequest cons
     if (result == ERROR_OK)
     {
         if (!cachedAuthToken.empty())
-            return HandleVerifyAuthToken(cachedAuthToken, continuation);
+            return HandleVerifyAuthToken(cachedAuthToken, continuation, true);
 
-        authentication::v2::client::ExternalChallengeNotification externalChallenge;
-        externalChallenge.set_payload_type("web_auth_url");
-        externalChallenge.set_payload(Trinity::StringFormat("http{}://{}:{}/bnetserver/login/", !SslContext::UsesDevWildcardCertificate() ? "s" : "",
-            sLoginService.GetHostnameForClient(_session->GetRemoteIpAddress()), sLoginService.GetPort()));
-        Service<authentication::v2::client::AuthenticationListener>(_session).OnExternalChallenge(&externalChallenge);
+        SendWebLoginChallenge();
     }
 
     return result;
+}
+
+void Authentication::SendWebLoginChallenge()
+{
+    authentication::v2::client::ExternalChallengeNotification externalChallenge;
+    externalChallenge.set_payload_type("web_auth_url");
+    externalChallenge.set_payload(Trinity::StringFormat("http{}://{}:{}/bnetserver/login/", !SslContext::UsesDevWildcardCertificate() ? "s" : "",
+        sLoginService.GetHostnameForClient(_session->GetRemoteIpAddress()), sLoginService.GetPort()));
+    Service<authentication::v2::client::AuthenticationListener>(_session).OnExternalChallenge(&externalChallenge);
 }
 
 uint32 Authentication::HandleVerifyAuthToken(authentication::v2::client::VerifyAuthTokenRequest const* request, NoData* /*response*/,
@@ -384,7 +401,8 @@ uint32 Authentication::HandleGenerateAuthToken(authentication::v2::client::Gener
     });
 }
 
-uint32 Authentication::HandleVerifyAuthToken(std::string_view authToken, std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation)
+uint32 Authentication::HandleVerifyAuthToken(std::string_view authToken, std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation,
+    bool cached)
 {
     return Shared::Authentication::HandleVerifyAuthToken(_session, authToken, [session = _session, continuation = std::move(continuation)](uint32 result) mutable
     {
@@ -417,7 +435,8 @@ uint32 Authentication::HandleVerifyAuthToken(std::string_view authToken, std::fu
         logonRecord->set_session_key(k.data(), 64);
 
         Service<authentication::v2::client::AuthenticationListener>(session).OnLogonComplete(&logonResult);
-    });
+    },
+    cached ? std::function<void()>([session = _session] { Authentication(session).SendWebLoginChallenge(); }) : nullptr);
 }
 }
 }

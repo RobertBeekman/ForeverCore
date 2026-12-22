@@ -37,8 +37,11 @@ namespace Battlenet::Services
         public:
             static uint32 HandleLogon(Session* session, ClientBuild::Program::Id program, std::string_view platform,
                 std::string_view locale, uint32 applicationVersion, std::string_view deviceId);
+            // askForWebLogin: set when authToken is the client's cached token (logon request); a token the server does not know, or one
+            // that expired, then opens the login page through it instead of failing the logon with ERROR_DENIED / ERROR_TIMED_OUT
             static uint32 HandleVerifyAuthToken(Session* session, std::string_view authToken,
-                std::function<void(uint32)> sendResponse, std::function<void(AccountInfo const*, std::string_view)> sendLogonComplete);
+                std::function<void(uint32)> sendResponse, std::function<void(AccountInfo const*, std::string_view)> sendLogonComplete,
+                std::function<void()> askForWebLogin = nullptr);
             static uint32 HandleGenerateAuthToken(Session* session, std::function<void(std::string_view)> sendResponse);
         };
     }
@@ -57,7 +60,9 @@ namespace Battlenet::Services
             uint32 HandleGenerateWebCredentials(authentication::v1::GenerateWebCredentialsRequest const* request, authentication::v1::GenerateWebCredentialsResponse* response, std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation) override;
 
         private:
-            uint32 HandleVerifyWebCredentials(std::string_view webCredentials, std::function<void(ServiceBase*, uint32, ::google::protobuf::Message const*)>& continuation);
+            uint32 HandleVerifyWebCredentials(std::string_view webCredentials, std::function<void(ServiceBase*, uint32, ::google::protobuf::Message const*)>& continuation,
+                bool cached = false);
+            void SendWebLoginChallenge();
         };
     }
 
@@ -75,7 +80,9 @@ namespace Battlenet::Services
             uint32 HandleGenerateAuthToken(authentication::v2::client::GenerateAuthTokenRequest const* request, authentication::v2::client::GenerateAuthTokenResponse* response, std::function<void(ServiceBase*, uint32, google::protobuf::Message const*)>& continuation) override;
 
         private:
-            uint32 HandleVerifyAuthToken(std::string_view authToken, std::function<void(ServiceBase*, uint32, ::google::protobuf::Message const*)>& continuation);
+            uint32 HandleVerifyAuthToken(std::string_view authToken, std::function<void(ServiceBase*, uint32, ::google::protobuf::Message const*)>& continuation,
+                bool cached = false);
+            void SendWebLoginChallenge();
         };
     }
 }

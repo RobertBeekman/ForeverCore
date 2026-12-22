@@ -2879,6 +2879,55 @@ class spell_sha_thorims_invocation_trigger : public SpellScript
     }
 };
 
+// Classic 1.60 (WoW Forever) 437009 - Totemic Call
+// "Relocates your active totems to your location." The client spell only summons an Invisible Stalker at the shaman's feet
+// (effect 0, TARGET_DEST_CASTER); moving the totems is server work. Each active totem keeps its place in the group: it moves by the
+// distance from the middle of the totems to the shaman, onto the ground there.
+class spell_sha_totemic_call : public SpellScript
+{
+    void RelocateTotems(SpellEffIndex /*effIndex*/)
+    {
+        Unit* caster = GetCaster();
+        WorldLocation const* dest = GetHitDest();
+        if (!dest)
+            return;
+
+        std::vector<Creature*> totems;
+        for (uint8 slot = SUMMON_SLOT_TOTEM; slot < MAX_TOTEM_SLOT; ++slot)
+            if (!caster->m_SummonSlot[slot].IsEmpty())
+                if (Creature* totem = caster->GetMap()->GetCreature(caster->m_SummonSlot[slot]))
+                    if (totem->IsTotem() && totem->IsAlive())
+                        totems.push_back(totem);
+
+        if (totems.empty())
+            return;
+
+        float centerX = 0.0f;
+        float centerY = 0.0f;
+        for (Creature const* totem : totems)
+        {
+            centerX += totem->GetPositionX();
+            centerY += totem->GetPositionY();
+        }
+        centerX /= totems.size();
+        centerY /= totems.size();
+
+        for (Creature* totem : totems)
+        {
+            float x = dest->GetPositionX() + (totem->GetPositionX() - centerX);
+            float y = dest->GetPositionY() + (totem->GetPositionY() - centerY);
+            float z = dest->GetPositionZ();
+            totem->UpdateAllowedPositionZ(x, y, z);
+            totem->NearTeleportTo(Position(x, y, z, totem->GetOrientation()));
+        }
+    }
+
+    void Register() override
+    {
+        OnEffectHit += SpellEffectFn(spell_sha_totemic_call::RelocateTotems, EFFECT_0, SPELL_EFFECT_SUMMON);
+    }
+};
+
 // 51564 - Tidal Waves
 class spell_sha_tidal_waves : public AuraScript
 {
@@ -3556,6 +3605,7 @@ void AddSC_shaman_spell_scripts()
     RegisterSpellScript(spell_sha_stormweaver);
     RegisterSpellScript(spell_sha_swirling_maelstrom);
     RegisterSpellScript(spell_sha_tidal_waves);
+    RegisterSpellScript(spell_sha_totemic_call);
     RegisterSpellScript(spell_sha_t3_6p_bonus);
     RegisterSpellScript(spell_sha_t3_8p_bonus);
     RegisterSpellScript(spell_sha_t8_elemental_4p_bonus);

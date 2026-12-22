@@ -331,7 +331,10 @@ struct classic_npc_grimstone : public EscortAI
             }
 
             // Lastly, spawn Theldren
-            if (Creature* theldren = me->SummonCreature(NPC_THELDREN, spawnX, spawnY, spawnZ, spawnO, TEMPSUMMON_DEAD_DESPAWN, 0s))
+            Creature* theldren = me->SummonCreature(NPC_THELDREN, spawnX, spawnY, spawnZ, spawnO, TEMPSUMMON_DEAD_DESPAWN, 0s);
+            TC_LOG_INFO("scripts", "[t05] Ring of Law challenge: {} mobs summoned, Theldren {}", uint32(MobCount),
+                theldren ? theldren->GetGUID().ToString() : std::string("NOT SUMMONED"));
+            if (theldren)
             {
                 RingBossGUID = theldren->GetGUID();
                 theldren->GetMotionMaster()->MovePoint(1, spawnX, spawnY, spawnZ);

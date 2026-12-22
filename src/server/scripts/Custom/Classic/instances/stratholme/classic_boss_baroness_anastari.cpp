@@ -250,7 +250,8 @@ struct classic_boss_baroness_anastari : public ScriptedAI
         if (BansheeCurse_Timer < diff)
         {
             // VMaNGOS CF_AURA_NOT_PRESENT
-            if (!me->GetVictim()->HasAura(SPELL_BANSHEECURSE) && DoCastVictim(SPELL_BANSHEECURSE) == SPELL_CAST_OK)
+            Unit* victim = me->GetVictim();
+            if (victim && !victim->HasAura(SPELL_BANSHEECURSE) && DoCastVictim(SPELL_BANSHEECURSE) == SPELL_CAST_OK)
                 BansheeCurse_Timer = 18000;
         }
         else

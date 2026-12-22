@@ -44,7 +44,7 @@ enum ClassicHerod
     SAY_HEROD_TRAINEE_SPAWN     = 2842, // The master has fallen!  Avenge him, my brethren!
 
     SPELL_HEROD_RUSHINGCHARGE   = 8260,
-    SPELL_HEROD_CLEAVE          = 15496,
+    SPELL_HEROD_CLEAVE          = 22540, // live Forever Cleave id (EG Link combat logs, 5 kills); VMaNGOS 15496 never shows there
     SPELL_HEROD_WHIRLWIND       = 8989,
     SPELL_HEROD_FRENZY          = 8269,
 

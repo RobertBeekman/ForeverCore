@@ -34,7 +34,7 @@ enum ClassicCannonMasterWilley : uint32
 {
     SPELL_WILLEY_KNOCK_AWAY = 10101,
     SPELL_WILLEY_PUMMEL     = 15615,
-    SPELL_WILLEY_SHOOT      = 20463,
+    SPELL_WILLEY_SHOOT      = 16496, // live Forever Shoot id (EG Link combat logs, 5 kills); 20463 never shows there
   //SPELL_SUMMON_CRIMSON    = 17279,            // Summons three Crimson Rifleman
 
     NPC_CRIMSON_RIFLEMAN    = 11054,

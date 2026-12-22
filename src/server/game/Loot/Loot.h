@@ -323,6 +323,9 @@ struct TC_GAME_API Loot
     void SetDungeonEncounterId(uint32 dungeonEncounterId) { _dungeonEncounterId = dungeonEncounterId; }
 
     bool isLooted() const { return gold == 0 && unlootedCount == 0; }
+    // isLooted, but money and shares that only bot players (WorldSession::IsBot) may take are not counted: a player's skinning is not
+    // held up by a party bot's quest drop or a world bot's kill that the bot never loots. Without a bot module this is isLooted.
+    bool IsLootedExceptBotShares() const;
     bool IsChanged() const { return _changed; }
 
     void NotifyLootList(Map const* map) const;
@@ -340,6 +343,8 @@ struct TC_GAME_API Loot
     void generateMoneyLoot(uint32 minAmount, uint32 maxAmount);
     bool FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError = false, uint16 lootMode = LOOT_MODE_DEFAULT, ItemContext context = ItemContext::NONE);
     void FillNotNormalLootFor(Player* player);        // count unlooted items
+    // who may open a loot that FillLoot never filled (no loot id, or a loot id without rows): money only
+    void FillLooterAccessWithoutItems(Player* lootOwner, bool personal);
 
     // Inserts the item into the loot (called by LootTemplate processors)
     void AddItem(LootStoreItem const& item);

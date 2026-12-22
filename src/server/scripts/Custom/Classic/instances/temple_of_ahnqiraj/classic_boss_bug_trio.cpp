@@ -211,10 +211,13 @@ struct classic_aq40_bug_trio_baseAI : public ScriptedAI
                 ResetThreatList();
                 m_bIsEating = false;
                 me->SetFullHealth();
-                me->SetTarget(me->GetVictim()->GetGUID());
                 me->UpdateSpeed(MOVE_RUN);
                 me->SetCanMelee(true);
-                me->GetMotionMaster()->MoveChase(me->GetVictim());
+                if (Unit* victim = me->GetVictim())
+                {
+                    me->SetTarget(victim->GetGUID());
+                    me->GetMotionMaster()->MoveChase(victim);
+                }
             }
             else
             {
@@ -450,7 +453,8 @@ struct classic_boss_vem : public classic_aq40_bug_trio_baseAI
         // Knock Away
         if (m_uiKnockBackTimer < uiDiff)
         {
-            if (me->IsWithinMeleeRange(me->GetVictim()) && !me->GetVictim()->HasUnitState(UNIT_STATE_STUNNED))
+            Unit* victim = me->GetVictim();
+            if (victim && me->IsWithinMeleeRange(victim) && !victim->HasUnitState(UNIT_STATE_STUNNED))
             {
                 if (DoCastVictim(SPELL_VEM_KNOCKBACK) == SPELL_CAST_OK)
                     m_uiKnockBackTimer = urand(10000, 14000);

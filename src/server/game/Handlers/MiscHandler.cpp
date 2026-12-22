@@ -433,7 +433,8 @@ void WorldSession::HandleStandStateChangeOpcode(WorldPackets::Misc::StandStateCh
 // ANY of { complete quest 98289, emote 86 (sit) }, each only while the rest aura 1289723 is on. Only a typed /sit sends emote 86;
 // sitting with the sit key or on a chair sends a stand state change, so that objective never counted (Discord, Kozhan 2026-11-11).
 // 98289 is hidden ("Camp Tutorial Area Trigger", in no client or server quest table); the server completes it on live.
-// INFERRED: it is completed when the rest starts, the one moment the tree's aura condition is met.
+// INFERRED: it is completed when the rest starts, the one moment the tree's aura condition is met. The rest aura's own script does
+// that (classic_spell_campfire_rest), so a rest that starts again while the player sits on counts too.
 //
 // A chair or bench seats the player with a near teleport onto its slot (GameObject::Use). The position lands with the client's
 // teleport ack, and the next Player::Update takes that as movement and removes the rest (it ends on moving, as eating does): a
@@ -448,7 +449,6 @@ void WorldSession::HandleStandStateChangeOpcode(WorldPackets::Misc::StandStateCh
 void WorldSession::UpdateCampfireRest(uint8 standState)
 {
     static constexpr uint32 SPELL_CAMPFIRE_REST = 1289723;
-    static constexpr uint32 QUEST_CAMP_TUTORIAL_AREA_TRIGGER = 98289;
     static constexpr uint32 SPELL_FOCUS_CAMPFIRE = 4;
     static constexpr float CAMPFIRE_RANGE = 15.0f;
     static constexpr uint32 GO_CAMP_CHAIR = 612275;
@@ -500,8 +500,6 @@ void WorldSession::UpdateCampfireRest(uint8 standState)
         return;
 
     _player->CastSpell(_player, SPELL_CAMPFIRE_REST, true);
-    if (_player->HasAura(SPELL_CAMPFIRE_REST))
-        _player->UpdateCriteria(CriteriaType::CompleteQuest, QUEST_CAMP_TUTORIAL_AREA_TRIGGER);
 }
 
 // The rest of a sit whose seat move has landed: Player::Update calls this after its movement interrupts, so the landing no longer

@@ -29,9 +29,9 @@ namespace
 enum ClassicNoxxion
 {
     SPELL_NOXXION_TOXICVOLLEY   = 21687,
-    SPELL_NOXXION_UPPERCUT      = 22916,
+    SPELL_NOXXION_UPPERCUT      = 10966, // live Forever Uppercut id (EG Link combat logs, 3 kills); 22916 never shows there
 
-    NPC_NOXXION_SPAWN           = 13456,    // Noxxion's Spawns
+    SPELL_SUMMON_NOXXION_SPAWNS = 21707,    // summons 5 Noxxion's Spawns (13456); live casts it once a fight
 
     FACTION_NOXXION_HOSTILE     = 14,
     FACTION_NOXXION_FRIENDLY    = 35,
@@ -70,12 +70,18 @@ struct classic_boss_noxxion : public ScriptedAI
         me->RemoveUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
     }
 
-    void SummonAdds(Unit* victim)
+    void JustSummoned(Creature* summon) override
     {
-        Position const pos = me->GetRandomPoint(*me, 8.0f); // VMaNGOS DoSpawnCreature(13456, 8.0f, ...) (random offset)
-        if (TempSummon* summoned = me->SummonCreature(NPC_NOXXION_SPAWN, pos, TEMPSUMMON_TIMED_OR_CORPSE_DESPAWN, 90s))
-            if (summoned->AI())
-                summoned->AI()->AttackStart(victim);
+        // 21707's summon properties (61) are an ally category, so the core makes the spawns Noxxion's guardians with his faction, which is
+        // the friendly 35 while he hides: players could not attack them (Discord 12-21, TheOlz). They keep their own (template) faction,
+        // as VMaNGOS summons them.
+        summon->SetFaction(summon->GetCreatureTemplate()->faction);
+
+        Unit* target = me->GetVictim();
+        if (!target)
+            target = SelectTarget(SelectTargetMethod::Random, 0);
+        if (target)
+            summon->AI()->AttackStart(target);
     }
 
     void UpdateAI(uint32 diff) override
@@ -125,8 +131,7 @@ struct classic_boss_noxxion : public ScriptedAI
             me->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
             // Invisible Model
             me->SetDisplayId(MODEL_NOXXION_INVISIBLE);
-            for (int i = 0; i < 5; ++i)
-                SummonAdds(me->GetVictim());
+            DoCastSelf(SPELL_SUMMON_NOXXION_SPAWNS, true);
             _invisible = true;
             _invisibleTimer = 15000;
             // VMaNGOS simply skipped DoMeleeAttackIfReady() while invisible; TC melee is automatic

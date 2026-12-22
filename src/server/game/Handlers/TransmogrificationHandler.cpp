@@ -25,6 +25,7 @@
 #include "Player.h"
 #include "TransmogMgr.h"
 #include "TransmogrificationPackets.h"
+#include "World.h"
 
 void WorldSession::HandleTransmogrifyItems(WorldPackets::Transmogrification::TransmogrifyItems& transmogrifyItems)
 {
@@ -66,7 +67,8 @@ void WorldSession::HandleTransmogrifyItems(WorldPackets::Transmogrification::Tra
             return false;
         }
         ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(itemModifiedAppearance->ItemID);
-        if (player->CanUseItem(itemTemplate) != EQUIP_ERR_OK)
+        // Transmog.IgnoreLevelRequirement = 1 lets a player use an appearance before reaching the item's required level
+        if (player->CanUseItem(itemTemplate, sWorld->getBoolConfig(CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT)) != EQUIP_ERR_OK)
         {
             TC_LOG_ERROR("entities.player.cheat", "WORLD: HandleTransmogrifyItems - {}, Name: {} tried to transmogrify using appearance he can never use ({}).", player->GetGUID().ToString(), player->GetName(), itemModifiedAppearanceId);
             return false;
@@ -483,6 +485,20 @@ void WorldSession::HandleTransmogOutfitUpdateSlots(WorldPackets::Transmogrificat
                 TC_LOG_ERROR("entities.player.cheat", "{} WorldSession::HandleTransmogOutfitUpdateSlots - player does not have appearance {} in collection.",
                     GetPlayerInfo(), slot.ItemModifiedAppearanceID);
                 return;
+            }
+
+            // As on the official realm, an appearance can't be used before the player reaches the item's required level,
+            // unless Transmog.IgnoreLevelRequirement = 1
+            if (!sWorld->getBoolConfig(CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT))
+            {
+                ItemModifiedAppearanceEntry const* itemModifiedAppearance = sItemModifiedAppearanceStore.LookupEntry(slot.ItemModifiedAppearanceID);
+                ItemTemplate const* itemTemplate = itemModifiedAppearance ? sObjectMgr->GetItemTemplate(itemModifiedAppearance->ItemID) : nullptr;
+                if (itemTemplate && _player->GetLevel() < itemTemplate->GetBaseRequiredLevel())
+                {
+                    TC_LOG_ERROR("entities.player.cheat", "{} WorldSession::HandleTransmogOutfitUpdateSlots - player is below the required level {} of appearance {}.",
+                        GetPlayerInfo(), itemTemplate->GetBaseRequiredLevel(), slot.ItemModifiedAppearanceID);
+                    return;
+                }
             }
 
             if (isTemporary)

@@ -17,10 +17,10 @@ namespace
     };
 }
 
-TEST_CASE("Hunter pets follow beside while other pet types retain their angle", "[PetFollowPosition]")
+TEST_CASE("Hunter pets and warlock demons follow beside, a set summon angle is kept", "[PetFollowPosition]")
 {
     CHECK(PetFollowPosition::FollowAngle(HUNTER_PET, PET_FOLLOW_ANGLE) == Catch::Approx(float(M_PI / 2)));
-    CHECK(PetFollowPosition::FollowAngle(SUMMON_PET, PET_FOLLOW_ANGLE) == PET_FOLLOW_ANGLE);
+    CHECK(PetFollowPosition::FollowAngle(SUMMON_PET, PET_FOLLOW_ANGLE) == Catch::Approx(float(M_PI / 2)));
     CHECK(PetFollowPosition::FollowAngle(SUMMON_PET, 0.75f) == 0.75f);
 }
 

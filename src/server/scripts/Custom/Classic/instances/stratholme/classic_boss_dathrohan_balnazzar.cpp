@@ -167,6 +167,20 @@ struct classic_boss_dathrohan_balnazzar : public ScriptedAI
         ClassicScriptText(SAY_DATHROHAN_AGGRO, me);
     }
 
+    // WoW Forever hotfix of 9 December 2026: "Grand Crusader Dathrohan should now always transform at 40% health". A burst that took
+    // him from above 40% to dead inside one AI update skipped Balnazzar; damage now stops just under 40% until he has transformed.
+    void DamageTaken(Unit* /*attacker*/, uint32& damage, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
+    {
+        if (m_bTransformed)
+            return;
+
+        uint32 const floorHealth = std::max<uint32>(1, me->CountPctFromMaxHealth(39));
+        if (me->GetHealth() <= floorHealth)
+            damage = 0;
+        else if (me->GetHealth() - floorHealth < damage)
+            damage = me->GetHealth() - floorHealth;
+    }
+
     void UpdateAI(uint32 uiDiff) override
     {
         if (!UpdateVictim())
@@ -217,8 +231,8 @@ struct classic_boss_dathrohan_balnazzar : public ScriptedAI
                 if (me->IsNonMeleeSpellCast(false))
                     me->InterruptNonMeleeSpells(false);
 
-                //restore hp, mana and stun
-                DoCast(me, SPELL_BALNAZZARTRANSFORM);
+                //restore hp, mana and stun (triggered: a silence or stun on him must not stop it)
+                DoCast(me, SPELL_BALNAZZARTRANSFORM, true);
                 me->UpdateEntry(NPC_BALNAZZAR);
                 m_uiTransform_Timer = 4000;
                 m_bTransformed = true;

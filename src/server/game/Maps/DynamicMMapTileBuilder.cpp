@@ -232,7 +232,9 @@ bool InvokeAsyncCallbackIfReady(TileBuildRequest& request)
             unsigned char* data = static_cast<unsigned char*>(dtAlloc(tileResult.size, DT_ALLOC_PERM));
             std::memcpy(data, tileResult.data.get(), tileResult.size);
 
-            request.NavMesh->addTile(data, tileResult.size, DT_TILE_FREE_DATA, tileRef, nullptr);
+            dtTileRef newRef = 0;
+            if (dtStatusSucceed(request.NavMesh->addTile(data, tileResult.size, DT_TILE_FREE_DATA, tileRef, &newRef)))
+                MMAP::MMapManager::instance()->CloseAreasInTile(*request.NavMesh, newRef, request.Id.TerrainMapId);   // a rebuilt tile closes them again
         }
     }
 

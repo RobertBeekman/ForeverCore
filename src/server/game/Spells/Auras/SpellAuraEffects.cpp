@@ -1555,8 +1555,13 @@ void AuraEffect::HandleShapeshiftBoosts(Unit* target, bool apply) const
             spellId = 5421;
             break;
         case FORM_BEAR_FORM:
-        case FORM_DIRE_BEAR_FORM:
             spellId = 1178;
+            spellId2 = 21178;
+            spellId3 = 106829;
+            spellId4 = 106899;
+            break;
+        case FORM_DIRE_BEAR_FORM:
+            spellId = 9635; // Dire Bear Form (Passive): 360% armor from items and its own health and attack power (Bear Form's 1178 has 180%)
             spellId2 = 21178;
             spellId3 = 106829;
             spellId4 = 106899;
@@ -1603,17 +1608,11 @@ void AuraEffect::HandleShapeshiftBoosts(Unit* target, bool apply) const
 
     if (apply)
     {
-        if (spellId)
-            target->CastSpell(target, spellId, this);
-
-        if (spellId2)
-            target->CastSpell(target, spellId2, this);
-
-        if (spellId3)
-            target->CastSpell(target, spellId3, this);
-
-        if (spellId4)
-            target->CastSpell(target, spellId4, this);
+        // Several of these form passives (106829/106899 bear, 107903 shadowform and others from later expansions) are not in the
+        // 1.60.1 client data: cast only the ones that exist instead of logging an unknown spell on every shapeshift
+        for (uint32 formSpellId : { spellId, spellId2, spellId3, spellId4 })
+            if (formSpellId && sSpellMgr->GetSpellInfo(formSpellId, DIFFICULTY_NONE))
+                target->CastSpell(target, formSpellId, this);
 
         if (target->GetTypeId() == TYPEID_PLAYER)
         {
@@ -1807,20 +1806,35 @@ void AuraEffect::HandleModStealth(AuraApplication const* aurApp, uint8 mode, boo
     Unit* target = aurApp->GetTarget();
     StealthType type = StealthType(GetMiscValue());
 
+    // A negative amount is a stealth penalty (Touch of Zanzil -50, Spotted -100): it lowers the stealth of a unit that
+    // stealths, it does not stealth the unit. Only a positive amount sets the stealth flag, the creeping walk and the
+    // stealth vision, and drops what stealth drops.
+    bool const stealths = GetAmountAsInt() > 0;
+    auto hasStealthingAura = [target, type]()
+    {
+        for (AuraEffect const* aurEff : target->GetAuraEffectsByType(SPELL_AURA_MOD_STEALTH))
+            if (aurEff->GetMiscValue() == int32(type) && aurEff->GetAmountAsInt() > 0)
+                return true;
+        return false;
+    };
+
     if (apply)
     {
-        target->m_stealth.AddFlag(type);
         target->m_stealth.AddValue(type, GetAmountAsInt());
 
-        target->SetVisFlag(UNIT_VIS_FLAGS_STEALTHED);
-        if (Player * playerTarget = target->ToPlayer())
-            playerTarget->AddAuraVision(PLAYER_FIELD_BYTE2_STEALTH);
+        if (stealths)
+        {
+            target->m_stealth.AddFlag(type);
+            target->SetVisFlag(UNIT_VIS_FLAGS_STEALTHED);
+            if (Player * playerTarget = target->ToPlayer())
+                playerTarget->AddAuraVision(PLAYER_FIELD_BYTE2_STEALTH);
+        }
     }
     else
     {
         target->m_stealth.AddValue(type, -GetAmountAsInt());
 
-        if (!target->HasAuraTypeWithMiscvalue(SPELL_AURA_MOD_STEALTH, type))
+        if (!hasStealthingAura())
             target->m_stealth.DelFlag(type);
 
         if (!target->m_stealth.GetFlags())
@@ -1832,7 +1846,7 @@ void AuraEffect::HandleModStealth(AuraApplication const* aurApp, uint8 mode, boo
     }
 
     // call functions which may have additional effects after changing state of unit
-    if (apply && (mode & AURA_EFFECT_HANDLE_REAL))
+    if (apply && stealths && (mode & AURA_EFFECT_HANDLE_REAL))
     {
         // drop flag at stealth in bg
         target->RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags::StealthOrInvis);

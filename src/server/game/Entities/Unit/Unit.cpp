@@ -59,6 +59,7 @@
 #include "Loot.h"
 #include "LootMgr.h"
 #include "LootPackets.h"
+#include "LossOfControl.h"
 #include "MapUtils.h"
 #include "MiscPackets.h"
 #include "MotionMaster.h"
@@ -978,8 +979,9 @@ TC_GAME_API std::atomic<uint64> g_classicRageHitGained(0);
     if (!damageDone)
         return 0;
 
-    // Classic 1.60 (vanilla): rage from damage taken
-    if (attacker && attacker != victim && damagetype != NODAMAGE && damageTaken && victim->GetTypeId() == TYPEID_PLAYER && victim->GetPowerType() == POWER_RAGE)
+    // Classic 1.60 (vanilla): rage from damage taken (also with Classic.ForeverRage: not measured on live yet, see ClassicRage.h)
+    if (attacker && attacker != victim && damagetype != NODAMAGE && damageTaken && victim->GetTypeId() == TYPEID_PLAYER
+        && victim->GetPowerType() == POWER_RAGE)
         victim->RewardClassicRage(float(damageTaken), false);
 
     uint32 health = victim->GetHealth();
@@ -2471,6 +2473,41 @@ void Unit::DoMeleeAttackIfReady()
     return rage;
 }
 
+namespace
+{
+// A swing's overkill against the victim's health before the hit, -1 for none (AttackerStateUpdate and its landed log)
+int32 GetSwingOverDamage(CalcDamageInfo const* damageInfo)
+{
+    uint64 const health = damageInfo->Target->GetHealth();
+    return damageInfo->Damage > health ? int32(damageInfo->Damage - health) : -1;
+}
+
+void FillAttackerStateUpdate(WorldPackets::CombatLog::AttackerStateUpdate& packet, CalcDamageInfo const* damageInfo, int32 overDamage)
+{
+    packet.Flags = damageInfo->HitInfo;
+    packet.AttackerGUID = damageInfo->Attacker->GetGUID();
+    packet.VictimGUID = damageInfo->Target->GetGUID();
+    packet.Damage = damageInfo->Damage;
+    packet.OriginalDamage = damageInfo->OriginalDamage;
+    packet.OverDamage = overDamage;
+
+    packet.SubDmg.emplace();
+    packet.SubDmg->SchoolMask = damageInfo->DamageSchoolMask;   // School of sub damage
+    packet.SubDmg->FDamage = damageInfo->Damage;                // sub damage
+    packet.SubDmg->Damage = damageInfo->Damage;                 // Sub Damage
+    packet.SubDmg->Absorbed = damageInfo->Absorb;
+    packet.SubDmg->Resisted = damageInfo->Resist;
+
+    packet.VictimState = damageInfo->TargetState;
+    packet.BlockAmount = damageInfo->Blocked;
+    packet.RageGained = damageInfo->RageGained;
+
+    WorldPackets::Spells::ContentTuningParams contentTuningParams;
+    if (contentTuningParams.GenerateDataForUnits(damageInfo->Attacker, damageInfo->Target))
+        packet.ContentTuning = contentTuningParams;
+}
+}
+
 void Unit::AttackerStateUpdate(Unit* victim, WeaponAttackType attType, bool extra)
 {
     if (HasUnitFlag(UNIT_FLAG_PACIFIED))
@@ -2567,22 +2604,62 @@ void Unit::AttackerStateUpdate(Unit* victim, WeaponAttackType attType, bool extr
                         if (dualWieldSpec->GetAuraType() == SPELL_AURA_DUMMY)
                             offHandRageBonusPct = float(dualWieldSpec->GetAmount());
                 // kept fractional until the rage is worked out, so the talent's bonus is not rounded away on small hits
-                float const rageDamage = ClassicRage::SwingRageDamage(damageInfo.HitOutCome == MELEE_HIT_DODGE || damageInfo.HitOutCome == MELEE_HIT_PARRY,
-                    damageInfo.CleanDamage, damageInfo.Damage + damageInfo.Absorb, offHandRageBonusPct);
-                if (rageDamage > 0.0f)
+                bool const dodgeOrParry = damageInfo.HitOutCome == MELEE_HIT_DODGE || damageInfo.HitOutCome == MELEE_HIT_PARRY;
+                if (sWorld->getBoolConfig(CONFIG_CLASSIC_FOREVER_RAGE))
                 {
-                    damageInfo.HitInfo |= HITINFO_RAGE_GAIN;
-                    damageInfo.RageGained = RewardClassicRage(rageDamage, true);
-                    g_classicRageHitDamage.fetch_add(uint64(rageDamage + 0.5f), std::memory_order_relaxed);
-                    g_classicRageHitGained.fetch_add(uint64(std::max<int64>(int64(damageInfo.RageGained), 0)), std::memory_order_relaxed);
+                    // Classic.ForeverRage (row 558): rage from the weapon's speed, not the damage; a dodge or parry gives none on live
+                    bool twoHand = false;
+                    float speedSec = float(GetBaseAttackTime(damageInfo.AttackType)) / 1000.0f;
+                    SpellShapeshiftFormEntry const* form = IsInFeralForm() ? sSpellShapeshiftFormStore.LookupEntry(GetShapeshiftForm()) : nullptr;
+                    if (form && form->CombatRoundTime > 0)
+                    {
+                        // Bear form (row 832): live gives a flat 11.25 rage a hit (22.5 on a crit) at every level, whatever the weapon
+                        // and the haste: the form's own swing time (2.5 s) at the two-hand rate
+                        twoHand = true;
+                        speedSec = float(form->CombatRoundTime) / 1000.0f;
+                    }
+                    else if (Player const* player = ToPlayer())
+                        if (Item const* weapon = player->GetWeaponForAttack(damageInfo.AttackType, true))
+                        {
+                            twoHand = weapon->GetTemplate()->GetInventoryType() == INVTYPE_2HWEAPON;
+                            speedSec = float(weapon->GetTemplate()->GetDelay()) / 1000.0f;
+                        }
+                    float const perSpeed = sWorld->getFloatConfig(twoHand ? CONFIG_CLASSIC_FOREVER_RAGE_TWO_HAND : CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND);
+                    float rage = ClassicRage::ForeverSwingRage(speedSec, perSpeed, damageInfo.HitOutCome == MELEE_HIT_CRIT,
+                        damageInfo.AttackType == OFF_ATTACK, offHandRageBonusPct);
+                    AddPct(rage, GetTotalAuraModifier(SPELL_AURA_MOD_RAGE_FROM_DAMAGE_DEALT));
+                    rage *= sWorld->getRate(RATE_POWER_RAGE_INCOME);
+                    if (!dodgeOrParry && rage > 0.0f)
+                    {
+                        damageInfo.HitInfo |= HITINFO_RAGE_GAIN;
+                        damageInfo.RageGained = ModifyPower(POWER_RAGE, int32(rage * 10), false);
+                    }
+                }
+                else
+                {
+                    float const rageDamage = ClassicRage::SwingRageDamage(dodgeOrParry,
+                        damageInfo.CleanDamage, damageInfo.Damage + damageInfo.Absorb, offHandRageBonusPct);
+                    if (rageDamage > 0.0f)
+                    {
+                        damageInfo.HitInfo |= HITINFO_RAGE_GAIN;
+                        damageInfo.RageGained = RewardClassicRage(rageDamage, true);
+                        g_classicRageHitDamage.fetch_add(uint64(rageDamage + 0.5f), std::memory_order_relaxed);
+                        g_classicRageHitGained.fetch_add(uint64(std::max<int64>(int64(damageInfo.RageGained), 0)), std::memory_order_relaxed);
+                    }
                 }
             }
 
-            SendAttackStateUpdate(&damageInfo);
+            // the overkill is the swing against the health before it; the landed log goes out once the damage is dealt, with the victim's
+            // real health then: what DealDamage takes off can differ from the swing (scaled creatures, sparring, scripts that hold a
+            // creature's health, god mode), and the client shows the log's health on the victim's frame
+            int32 const overDamage = GetSwingOverDamage(&damageInfo);
+            SendAttackStateUpdate(&damageInfo, false);
 
             _lastDamagedTargetGuid = victim->GetGUID();
 
             DealMeleeDamage(&damageInfo, true);
+
+            SendAttackSwingLandedLog(&damageInfo, overDamage);
 
             DamageInfo dmgInfo(damageInfo);
             Unit::ProcSkillsAndAuras(damageInfo.Attacker, damageInfo.Target, damageInfo.ProcAttacker, damageInfo.ProcVictim, PROC_SPELL_TYPE_NONE, PROC_SPELL_PHASE_NONE, dmgInfo.GetHitMask(), nullptr, &dmgInfo, nullptr);
@@ -2653,9 +2730,6 @@ MeleeHitOutcome Unit::RollMeleeOutcomeAgainst(Unit const* victim, WeaponAttackTy
 
     int32    sum = 0, tmp = 0;
     int32    roll = urand(0, 9999);
-
-    int32 attackerLevel = GetLevelForTarget(victim);
-    int32 victimLevel = victim->GetLevelForTarget(this);
 
     // check if attack comes from behind, nobody can parry or block if attacker is behind
     bool canParryOrBlock = victim->HasInArc(float(M_PI), this) || victim->HasAuraType(SPELL_AURA_IGNORE_HIT_DIRECTION);
@@ -3376,7 +3450,7 @@ void Unit::_UpdateAutoRepeatSpell()
     // castroutine
     if (isAttackReady(RANGED_ATTACK) && m_currentSpells[CURRENT_AUTOREPEAT_SPELL]->getState() != SPELL_STATE_PREPARING)
     {
-        if (classicAutoShot && !IsClassicAutoShotWindupDone())
+        if ((classicAutoShot || autoRepeatSpellInfo->Id == ClassicAutoShot::WandShootSpellId) && !IsClassicAutoShotWindupDone(autoRepeatSpellInfo->Id))
             return;
 
         // Check if able to cast
@@ -3491,9 +3565,9 @@ void Unit::SetCurrentCastSpell(Spell* pSpell)
         }
         case CURRENT_AUTOREPEAT_SPELL:
         {
-            // Classic 1.60: Auto Shot turned on (not the next shot of a running one) starts its half-second wind-up
-            if (pSpell->GetSpellInfo()->Id == ClassicAutoShot::SpellId
-                && (!m_currentSpells[CSpellType] || m_currentSpells[CSpellType]->GetSpellInfo()->Id != ClassicAutoShot::SpellId))
+            // Classic 1.60: Auto Shot or a wand's Shoot turned on (not the next shot of a running one) starts its half-second wind-up
+            if (ClassicAutoShot::HasWindup(pSpell->GetSpellInfo()->Id)
+                && (!m_currentSpells[CSpellType] || m_currentSpells[CSpellType]->GetSpellInfo()->Id != pSpell->GetSpellInfo()->Id))
             {
                 m_classicAutoShotStillSince = GameTime::GetGameTimeMS();
                 m_classicAutoShotLastReported = SPELL_CAST_OK;
@@ -3591,14 +3665,14 @@ void Unit::FinishSpell(CurrentSpellTypes spellType, SpellCastResult result /*= S
     spell->finish(result);
 }
 
-bool Unit::IsClassicAutoShotWindupDone() const
+bool Unit::IsClassicAutoShotWindupDone(uint32 spellId) const
 {
-    if (GetTypeId() != TYPEID_PLAYER)
+    if (GetTypeId() != TYPEID_PLAYER || !ClassicAutoShot::HasWindup(spellId))
         return true;
 
-    // Auto Shot not on yet: this is the shot that turns it on, the wind-up starts with it
+    // not on yet: this is the shot that turns it on, the wind-up starts with it
     Spell const* current = m_currentSpells[CURRENT_AUTOREPEAT_SPELL];
-    if (!current || current->GetSpellInfo()->Id != ClassicAutoShot::SpellId)
+    if (!current || current->GetSpellInfo()->Id != spellId)
         return false;
 
     return ClassicAutoShot::IsWindupDone(GameTime::GetGameTimeMS(), m_classicAutoShotStillSince);
@@ -3973,6 +4047,38 @@ void Unit::_ApplyAuraEffect(Aura* aura, uint8 effIndex)
 
 // handles effects of aura application
 // should be done after registering aura in lists
+void LossOfControl::SendAuraUpdate(AuraApplication const* aurApp, uint32 effMask)
+{
+    Unit* target = aurApp->GetTarget();
+    // the alert hangs on the aura's slot (the client clears it when that slot's aura goes), so a hidden aura (no slot) gets none
+    if (target->GetTypeId() != TYPEID_PLAYER || aurApp->IsPositive() || aurApp->GetSlot() >= MAX_AURAS)
+        return;
+
+    Aura const* aura = aurApp->GetBase();
+    WorldPackets::Spells::LossOfControlAuraUpdate update;
+    update.AffectedGUID = target->GetGUID();
+    for (AuraEffect const* aurEff : aura->GetAuraEffects())
+    {
+        if (!(effMask & (1 << aurEff->GetEffIndex())) || !aurApp->HasEffect(aurEff->GetEffIndex()))
+            continue;
+
+        Mechanics const mechanic = aura->GetSpellInfo()->GetEffectMechanic(aurEff->GetEffIndex());
+        LossOfControl::Type const type = LossOfControl::TypeForAura(aurEff->GetAuraType(), mechanic);
+        if (type == LossOfControl::TYPE_NONE)
+            continue;
+
+        WorldPackets::Spells::LossOfControlInfo& info = update.Infos.emplace_back();
+        info.Duration = aura->GetDuration();
+        info.AuraSlot = aurApp->GetSlot();
+        info.EffectIndex = aurEff->GetEffIndex();
+        info.Type = type;
+        info.Mechanic = uint8(mechanic);
+    }
+
+    if (!update.Infos.empty())
+        target->SendMessageToSet(update.Write(), true);
+}
+
 void Unit::_ApplyAura(AuraApplication* aurApp, uint32 effMask)
 {
     Aura* aura = aurApp->GetBase();
@@ -4023,6 +4129,9 @@ void Unit::_ApplyAura(AuraApplication* aurApp, uint32 effMask)
                 break;
         }
     }
+
+    if (!aurApp->GetRemoveMode())
+        LossOfControl::SendAuraUpdate(aurApp, effMask);
 
     if (Player* player = ToPlayer())
     {
@@ -6079,7 +6188,18 @@ void Unit::SendPeriodicAuraLog(SpellPeriodicAuraLogInfo* info)
     spellLogEffect.Amount = info->damage;
     spellLogEffect.OriginalDamage = info->originalDamage;
     spellLogEffect.OverHealOrKill = info->overDamage;
-    spellLogEffect.SchoolMaskOrPower = aura->GetSpellInfo()->GetSchoolMask();
+    switch (aura->GetAuraType())
+    {
+        // the client reads the power type here for these auras; a school mask (64 = arcane) makes it read past its power table and crash
+        case SPELL_AURA_OBS_MOD_POWER:
+        case SPELL_AURA_PERIODIC_ENERGIZE:
+        case SPELL_AURA_PERIODIC_MANA_LEECH:
+            spellLogEffect.SchoolMaskOrPower = aura->GetMiscValue();
+            break;
+        default:
+            spellLogEffect.SchoolMaskOrPower = aura->GetSpellInfo()->GetSchoolMask();
+            break;
+    }
     spellLogEffect.AbsorbedOrAmplitude = info->absorb;
     spellLogEffect.Resisted = info->resist;
     spellLogEffect.Crit = info->critical;
@@ -6112,65 +6232,44 @@ void Unit::SendSpellDamageImmune(Unit* target, uint32 spellId, bool isPeriodic)
     SendMessageToSet(spellOrDamageImmune.Write(), true);
 }
 
-void Unit::SendAttackStateUpdate(CalcDamageInfo* damageInfo)
+void Unit::SendAttackStateUpdate(CalcDamageInfo* damageInfo, bool sendSwingLandedLog /*= true*/)
 {
+    int32 const overDamage = GetSwingOverDamage(damageInfo);
+
     WorldPackets::CombatLog::AttackerStateUpdate packet;
-    packet.Flags = damageInfo->HitInfo;
-    packet.AttackerGUID = damageInfo->Attacker->GetGUID();
-    packet.VictimGUID = damageInfo->Target->GetGUID();
-    packet.Damage = damageInfo->Damage;
-    packet.OriginalDamage = damageInfo->OriginalDamage;
-    int32 overkill = damageInfo->Damage - damageInfo->Target->GetHealth();
-    packet.OverDamage = (overkill < 0 ? -1 : overkill);
-
-    packet.SubDmg.emplace();
-    packet.SubDmg->SchoolMask = damageInfo->DamageSchoolMask;   // School of sub damage
-    packet.SubDmg->FDamage = damageInfo->Damage;                // sub damage
-    packet.SubDmg->Damage = damageInfo->Damage;                 // Sub Damage
-    packet.SubDmg->Absorbed = damageInfo->Absorb;
-    packet.SubDmg->Resisted = damageInfo->Resist;
-
-    packet.VictimState = damageInfo->TargetState;
-    packet.BlockAmount = damageInfo->Blocked;
-    packet.RageGained = damageInfo->RageGained;
-
+    FillAttackerStateUpdate(packet, damageInfo, overDamage);
     packet.LogData.Initialize(damageInfo->Attacker);
-
-    WorldPackets::Spells::ContentTuningParams contentTuningParams;
-    if (contentTuningParams.GenerateDataForUnits(damageInfo->Attacker, damageInfo->Target))
-        packet.ContentTuning = contentTuningParams;
-
     SendCombatLogMessage(&packet);
 
-    // Classic 1.60: the official server follows every swing with SMSG_ATTACK_SWING_LANDED_LOG to the players in it (sniff 70205:
-    // uint32 0, then the same swing with the victim's log data); the client's combat log swing events use it
-    if (damageInfo->Attacker->GetTypeId() == TYPEID_PLAYER || damageInfo->Target->GetTypeId() == TYPEID_PLAYER)
-    {
-        WorldPackets::CombatLog::AttackerStateUpdate landed;
-        landed.Flags = packet.Flags;
-        landed.AttackerGUID = packet.AttackerGUID;
-        landed.VictimGUID = packet.VictimGUID;
-        landed.Damage = packet.Damage;
-        landed.OriginalDamage = packet.OriginalDamage;
-        landed.OverDamage = packet.OverDamage;
-        landed.SubDmg = packet.SubDmg;
-        landed.VictimState = packet.VictimState;
-        landed.BlockAmount = packet.BlockAmount;
-        landed.RageGained = packet.RageGained;
-        landed.ContentTuning = packet.ContentTuning;
-        landed.LogData.Initialize(damageInfo->Target);
-        landed.Write();
-
-        WorldPacket const* round = landed.GetFullLogPacket();
-        WorldPacket landedLog(SMSG_ATTACK_SWING_LANDED_LOG, 4 + round->size());
-        landedLog << uint32(0);
-        landedLog.append(round->data(), round->size());
-        for (Unit* unit : { damageInfo->Attacker, damageInfo->Target })
-            if (Player* player = unit->ToPlayer())
-                player->SendDirectMessage(&landedLog);
-    }
+    // callers without a swing of their own to deal (scripts, commands, misses) have already dealt any damage
+    if (sendSwingLandedLog)
+        SendAttackSwingLandedLog(damageInfo, overDamage);
 
     DeathRecap::RecordMelee(damageInfo);
+}
+
+void Unit::SendAttackSwingLandedLog(CalcDamageInfo const* damageInfo, int32 overDamage)
+{
+    // Classic 1.60: the official server follows every swing with SMSG_ATTACK_SWING_LANDED_LOG to the players in it (sniff 70205:
+    // uint32 0, then the same swing with the victim's log data); the client's combat log swing events use it, and the client shows
+    // the log's health on the victim's frame. So it reads the victim's health after the damage was dealt: a guess (health before
+    // minus the swing, 12-07) put health on the frame that the victim never had whenever DealDamage took off another amount
+    // (Jabartik, 12-06 and 12-12).
+    if (damageInfo->Attacker->GetTypeId() != TYPEID_PLAYER && damageInfo->Target->GetTypeId() != TYPEID_PLAYER)
+        return;
+
+    WorldPackets::CombatLog::AttackerStateUpdate landed;
+    FillAttackerStateUpdate(landed, damageInfo, overDamage);
+    landed.LogData.Initialize(damageInfo->Target);
+    landed.Write();
+
+    WorldPacket const* round = landed.GetFullLogPacket();
+    WorldPacket landedLog(SMSG_ATTACK_SWING_LANDED_LOG, 4 + round->size());
+    landedLog << uint32(0);
+    landedLog.append(round->data(), round->size());
+    for (Unit* unit : { damageInfo->Attacker, damageInfo->Target })
+        if (Player* player = unit->ToPlayer())
+            player->SendDirectMessage(&landedLog);
 }
 
 void Unit::SendAttackStateUpdate(uint32 HitInfo, Unit* target, uint8 /*SwingType*/, SpellSchoolMask damageSchoolMask, uint32 Damage, uint32 AbsorbDamage, uint32 Resist, VictimState TargetState, uint32 BlockedAmount, uint32 RageGained)
@@ -6724,6 +6823,21 @@ Minion* Unit::GetFirstMinion() const
     return nullptr;
 }
 
+// Pet::LoadPetFromDB claims the control slot before the asynchronous map insertion.
+static Pet* FindLoadingGuardianPet(Unit const& owner)
+{
+    ObjectGuid const guid = owner.GetPetGUID();
+    if (!guid.IsPet())
+        return nullptr;
+
+    for (Unit* controlled : owner.m_Controlled)
+        if (controlled->GetGUID() == guid && controlled->GetOwnerGUID() == owner.GetGUID())
+            if (Pet* pet = controlled->ToPet(); pet && pet->IsLoading())
+                return pet;
+
+    return nullptr;
+}
+
 Guardian* Unit::GetGuardianPet() const
 {
     ObjectGuid pet_guid = GetPetGUID();
@@ -6732,6 +6846,9 @@ Guardian* Unit::GetGuardianPet() const
         if (Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid))
             if (pet->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
                 return (Guardian*)pet;
+
+        if (FindLoadingGuardianPet(*this))
+            return nullptr;
 
         TC_LOG_FATAL("entities.unit", "Unit::GetGuardianPet: Guardian {} not exist.", pet_guid.ToString());
         const_cast<Unit*>(this)->SetPetGUID(ObjectGuid::Empty);
@@ -6771,7 +6888,11 @@ void Unit::SetMinion(Minion *minion, bool apply)
         // Can only have one pet. If a new one is summoned, dismiss the old one.
         if (minion->IsGuardianPet())
         {
-            if (Guardian* oldPet = GetGuardianPet())
+            Guardian* oldPet = FindLoadingGuardianPet(*this);
+            if (!oldPet)
+                oldPet = GetGuardianPet();
+
+            if (oldPet)
             {
                 if (oldPet != minion && (oldPet->IsPet() || minion->IsPet() || oldPet->GetEntry() != minion->GetEntry()))
                 {
@@ -12262,8 +12383,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
                 if (dungeonEncounter)
                     loot->SetDungeonEncounterId(dungeonEncounter->ID);
 
-                if (uint32 lootid = creature->GetLootId())
-                    loot->FillLoot(lootid, LootTemplates_Creature, looter, !group, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter));
+                uint32 const lootid = creature->GetLootId();
+                if (!lootid || !loot->FillLoot(lootid, LootTemplates_Creature, looter, !group, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter)))
+                    loot->FillLooterAccessWithoutItems(looter, !group);   // money only: the looters still need their access
 
                 if (creature->GetLootMode() > 0)
                     loot->generateMoneyLoot(creature->GetCreatureDifficulty()->GoldMin, creature->GetCreatureDifficulty()->GoldMax);
@@ -12296,8 +12418,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
 
                     Loot* loot = new Loot(creature->GetMap(), creature->GetGUID(), LOOT_CORPSE, dungeonEncounter ? group : nullptr);
 
-                    if (uint32 lootid = creature->GetLootId())
-                        loot->FillLoot(lootid, LootTemplates_Creature, looter, dungeonEncounter != nullptr, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter));
+                    uint32 const lootid = creature->GetLootId();
+                    if (!lootid || !loot->FillLoot(lootid, LootTemplates_Creature, looter, dungeonEncounter != nullptr, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter)))
+                        loot->FillLooterAccessWithoutItems(looter, dungeonEncounter != nullptr);   // money only
 
                     if (creature->GetLootMode() > 0)
                         loot->generateMoneyLoot(creature->GetCreatureDifficulty()->GoldMin, creature->GetCreatureDifficulty()->GoldMax);
@@ -12322,8 +12445,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
                     if (dungeonEncounter)
                         loot->SetDungeonEncounterId(dungeonEncounter->ID);
 
-                    if (uint32 lootid = creature->GetLootId())
-                        loot->FillLoot(lootid, LootTemplates_Creature, tapper, true, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), tapper));
+                    uint32 const lootid = creature->GetLootId();
+                    if (!lootid || !loot->FillLoot(lootid, LootTemplates_Creature, tapper, true, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), tapper)))
+                        loot->FillLooterAccessWithoutItems(tapper, true);   // money only
 
                     if (creature->GetLootMode() > 0)
                         loot->generateMoneyLoot(creature->GetCreatureDifficulty()->GoldMin, creature->GetCreatureDifficulty()->GoldMax);
@@ -13590,6 +13714,21 @@ uint32 Unit::GetModelForForm(ShapeshiftForm form, uint32 spellId) const
             break;
     }
 
+    // Classic 1.60: with the 5-piece Embrace of the Viper (item set 162, its bonus Dream Venom 1291807) Cat Form is a serpent, its colour
+    // by race. Live displays (captures 12-01..12-08, druids with 1291807 in Cat Form): Night Elf 144058, Tauren 144057, Skyborne 144059
+    // (both sexes seen for Skyborne, so by race only). Skyborne Horde was not seen; it takes the Skyborne display (same race model).
+    if (form == FORM_CAT_FORM && HasAura(1291807))
+    {
+        switch (GetRace())
+        {
+            case RACE_NIGHTELF:         return 144058;
+            case RACE_TAUREN:           return 144057;
+            case RACE_SKYBORNE_ALLIANCE:
+            case RACE_SKYBORNE_HORDE:   return 144059;
+            default:                    break;
+        }
+    }
+
     if (Player const* player = ToPlayer())
     {
         if (Aura* artifactAura = GetAura(ARTIFACTS_ALL_WEAPONS_GENERAL_WEAPON_EQUIPPED_PASSIVE))
@@ -14169,14 +14308,20 @@ int32 Unit::RewardClassicRage(float damage, bool attacker)
     return ModifyPower(POWER_RAGE, int32(addRage * 10), false);
 }
 
-// Classic 1.60 (vanilla) combat table: weapon skill of an attack. Players: skill of the weapon (with bonuses), feral forms and
-// creatures: the maximum for the level (5 per level)
+// Classic 1.60 (vanilla) combat table: weapon skill of an attack. Players: skill of the weapon (with bonuses), feral forms: the
+// Feral Combat skill; creatures: the maximum for the level (5 per level)
 int32 Unit::GetClassicWeaponSkill(WeaponAttackType attType, Unit const* victim) const
 {
     if (Player const* player = ToPlayer())
     {
+        // Classic 1.60: cat and bear attacks use the druid's Feral Combat skill, which rises like a weapon skill (live)
         if (player->IsInFeralForm())
+        {
+            if (attType == BASE_ATTACK)
+                if (int32 value = player->GetSkillValue(SKILL_FERAL_COMBAT_CLASSIC))
+                    return value;
             return GetMaxSkillValueForLevel(victim);
+        }
 
         uint32 skill = SKILL_UNARMED;
         if (Item const* weapon = player->GetWeaponForAttack(attType, true))

@@ -32,6 +32,8 @@ EndScriptData */
 #include "GitRevision.h"
 #include "Language.h"
 #include "Log.h"
+#include "Map.h"
+#include "MapManager.h"
 #include "MySQLThreading.h"
 #include "RBAC.h"
 #include "RealmList.h"
@@ -45,7 +47,9 @@ EndScriptData */
 #include <boost/filesystem/operations.hpp>
 #include <openssl/crypto.h>
 #include <openssl/opensslv.h>
+#include <algorithm>
 #include <numeric>
+#include <vector>
 
 #if TRINITY_COMPILER_IS_GCC
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -268,6 +272,28 @@ public:
         handler->PSendSysMessage(LANG_CONNECTED_USERS, activeClientsNum, maxActiveClientsNum, queuedClientsNum, maxQueuedClientsNum);
         handler->PSendSysMessage(LANG_UPTIME, uptime.c_str());
         handler->PSendSysMessage(LANG_UPDATE_DIFF, updateTime);
+
+        // Dev load numbers (the same line on every build, bot module or not): loaded maps, loaded grids, players on maps
+        // (bots included) and the three maps with the most grids.
+        {
+            struct MapLoad { uint32 id; uint32 instance; uint32 grids; uint32 players; };
+            std::vector<MapLoad> loads;
+            uint32 totalGrids = 0, totalPlayers = 0;
+            sMapMgr->DoForAllMaps([&](Map* map)
+            {
+                MapLoad load{ map->GetId(), map->GetInstanceId(), 0, map->GetPlayersCountExceptGMs() };
+                for (auto itr = map->GridRefManager<NGridType>::begin(); itr != map->GridRefManager<NGridType>::end(); ++itr)
+                    ++load.grids;
+                totalGrids += load.grids;
+                totalPlayers += load.players;
+                loads.push_back(load);
+            });
+            std::sort(loads.begin(), loads.end(), [](MapLoad const& a, MapLoad const& b) { return a.grids > b.grids; });
+            std::string top;
+            for (std::size_t i = 0; i < loads.size() && i < 3; ++i)
+                top += " " + std::to_string(loads[i].id) + ":" + std::to_string(loads[i].grids) + "g/" + std::to_string(loads[i].players) + "p";
+            handler->PSendSysMessage("Load: maps=%u grids=%u players_on_maps=%u | top%s", uint32(loads.size()), totalGrids, totalPlayers, top.c_str());
+        }
         // Can't use sWorld->ShutdownMsg here in case of console command
         if (sWorld->IsShuttingDown())
             handler->PSendSysMessage(LANG_SHUTDOWN_TIMELEFT, secsToTimeString(sWorld->GetShutDownTimeLeft()).c_str());

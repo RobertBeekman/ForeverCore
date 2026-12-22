@@ -400,8 +400,12 @@ public:
         // converting string that we try to find to lower case
         wstrToLower(namePart);
 
+        // The text can match several lines: ".learn all recipes engineering" also fits Gnomish and Goblin Engineering, whose ids
+        // come first, and only the profession's own line holds its recipes (through its child lines). So a whole-name match beats
+        // a part match and a top-level line (no parent) beats a child line; among equals the first line found wins.
         uint32 skillId = 0;
         char const* name = nullptr;
+        int32 bestScore = -1;
         for (uint32 i = 1; i < sSkillLineStore.GetNumRows(); ++i)
         {
             SkillLineEntry const* skillInfo = sSkillLineStore.LookupEntry(i);
@@ -413,20 +417,26 @@ public:
                 !skillInfo->CanLink)                            // only prof with recipes have set
                 continue;
 
-            LocaleConstant locale = LOCALE_enUS;
-            for (; locale < TOTAL_LOCALES; locale = LocaleConstant(locale + 1))
+            for (LocaleConstant locale = LOCALE_enUS; locale < TOTAL_LOCALES; locale = LocaleConstant(locale + 1))
             {
-                name = skillInfo->DisplayName[locale];
-                if (!name || !*name)
+                char const* lineName = skillInfo->DisplayName[locale];
+                if (!lineName || !*lineName || !Utf8FitTo(lineName, namePart))
                     continue;
 
-                if (Utf8FitTo(name, namePart))
-                    break;
-            }
-
-            if (locale < TOTAL_LOCALES)
-            {
-                skillId = i;
+                std::wstring wideName;
+                bool wholeName = false;
+                if (Utf8toWStr(lineName, wideName))
+                {
+                    wstrToLower(wideName);
+                    wholeName = wideName == static_cast<std::wstring const&>(namePart);
+                }
+                int32 const score = (wholeName ? 2 : 0) + (skillInfo->ParentSkillLineID == 0 ? 1 : 0);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    skillId = i;
+                    name = lineName;
+                }
                 break;
             }
         }

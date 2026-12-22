@@ -105,7 +105,9 @@ class classic_spell_rog_preparation : public SpellScript
     void HandleDummy(SpellEffIndex /*effIndex*/)
     {
         Unit* rogue = GetCaster();
-        for (uint32 spellId : { 5277u, 2983u, 8696u, 11305u, 1856u, 1857u, 14177u, 14183u })
+        // WoW Forever hotfix of 3 December 2026: Preparation also finishes Shank's cooldown (ranks 1329283 and 1329549).
+        // Seen in Everlake core 0e02f10d (GPL), with thanks.
+        for (uint32 spellId : { 5277u, 2983u, 8696u, 11305u, 1856u, 1857u, 14177u, 14183u, 1329283u, 1329549u })
             if (rogue->GetSpellHistory()->HasCooldown(spellId))
                 rogue->GetSpellHistory()->ResetCooldown(spellId, true);
     }
@@ -336,9 +338,11 @@ private:
 // Garrote gets attack power * 3 / 100. The amount is fixed when the bleed is applied, with the combo points the finisher is spending.
 class classic_spell_rog_bleed_attack_power : public AuraScript
 {
-    static constexpr float RUPTURE_AP_PER_COMBO_POINT = 0.01f;      // vMaNGOS: cp / 100 of attack power, up to RUPTURE_AP_MAX_COMBO_POINTS
+    // vMaNGOS: cp / 100 of attack power (up to RUPTURE_AP_MAX_COMBO_POINTS) and 3% a Garrote tick; both x1.18 with the 7 Dec 2026 hotfixes
+    // (Rupture and Garrote damage +18%)
+    static constexpr float RUPTURE_AP_PER_COMBO_POINT = 0.01f * 1.18f;
     static constexpr int32 RUPTURE_AP_MAX_COMBO_POINTS = 3;
-    static constexpr float GARROTE_AP_COEFFICIENT = 0.03f;          // vMaNGOS: 3% of attack power per tick
+    static constexpr float GARROTE_AP_COEFFICIENT = 0.03f * 1.18f;
 
     void CalcAmount(AuraEffect const* /*aurEff*/, SpellEffectValue& amount, bool& canBeRecalculated)
     {
@@ -370,7 +374,7 @@ class classic_spell_rog_bleed_attack_power : public AuraScript
 // Forever's in-game tests read 4 / 100 a combo point instead (wowsims/forever, MIT, docs/evidence EV-0086, sim/rogue/eviscerate.go).
 class classic_spell_rog_eviscerate : public SpellScript
 {
-    static constexpr float EVISCERATE_AP_PER_COMBO_POINT = 0.04f;
+    static constexpr float EVISCERATE_AP_PER_COMBO_POINT = 0.04f * 1.11f;     // Eviscerate damage +11%, 7 Dec 2026 hotfixes
 
     void CalculateDamage(SpellEffectInfo const& /*spellEffectInfo*/, Unit* /*victim*/, int32& /*damage*/, int32& flatMod, float& /*pctMod*/) const
     {
@@ -388,7 +392,7 @@ class classic_spell_rog_eviscerate : public SpellScript
 // states no attack power share (a tester's in-game reading, wowsims/forever, MIT, docs/evidence EV-0086, sim/rogue/poisons.go).
 class classic_spell_rog_instant_poison_attack_power : public SpellScript
 {
-    static constexpr float INSTANT_POISON_AP_COEFFICIENT = 0.01f;
+    static constexpr float INSTANT_POISON_AP_COEFFICIENT = 0.01f * 1.20f;     // Instant Poison damage +20%, 7 Dec 2026 hotfixes
 
     void CalculateDamage(SpellEffectInfo const& /*spellEffectInfo*/, Unit* /*victim*/, int32& /*damage*/, int32& flatMod, float& /*pctMod*/) const
     {
@@ -407,7 +411,7 @@ class classic_spell_rog_instant_poison_attack_power : public SpellScript
 // stack is added, so it follows the rogue's attack power then, like the sim (dots do not snapshot, R-0006).
 class classic_spell_rog_deadly_poison_attack_power : public AuraScript
 {
-    static constexpr float DEADLY_POISON_AP_COEFFICIENT = 0.009f;
+    static constexpr float DEADLY_POISON_AP_COEFFICIENT = 0.009f * 1.35f;     // Deadly Poison damage +35%, 7 Dec 2026 hotfixes
 
     void CalcAmount(AuraEffect const* aurEff, SpellEffectValue& amount, bool& /*canBeRecalculated*/)
     {
@@ -493,6 +497,7 @@ class classic_spell_rog_death_mark : public AuraScript
     static constexpr uint32 SPELL_ROGUE_COUP_DE_GRACE = 14162;
     static constexpr float STORED_PER_COMBO_POINT = 0.12f;
     static constexpr float CAP_ATTACK_POWER_PER_COMBO_POINT = 0.04f;
+    static constexpr float CAP_MULTIPLIER = 1.5f;      // 7 Dec 2026 hotfixes: Death Mark's stored damage cap +50%
     static constexpr uint32 ROGUE_GARROTE_OR_RUPTURE = 0x00100100;     // family flags word 0: Garrote 0x100, Rupture 0x100000
 
     struct CapRow { uint32 SpellId; float Base; float PerPoint; };
@@ -549,7 +554,7 @@ class classic_spell_rog_death_mark : public AuraScript
 
         float const points = float(_comboPoints);
         float const cap = (row->Base + row->PerPoint * points + CAP_ATTACK_POWER_PER_COMBO_POINT * points * rogue->GetTotalAttackPowerValue(BASE_ATTACK))
-            * (1.0f + rogue->GetUnitCriticalChanceDone(BASE_ATTACK) / 100.0f) * CoupDeGrace(rogue);
+            * (1.0f + rogue->GetUnitCriticalChanceDone(BASE_ATTACK) / 100.0f) * CoupDeGrace(rogue) * CAP_MULTIPLIER;
         uint32 const damage = uint32(std::min(_stored, cap));
         if (!damage)
             return;
@@ -613,6 +618,40 @@ class classic_spell_rog_vanish : public SpellScript
     }
 };
 
+// 6770, 2070, 11297 - Sap, with Quick Getaway (1310728): "increases your movement speed by $s2% for $1329282d after Sapping a target".
+// The talent's effect 1 is a proc that casts the speed (1329282) with its amount (15/30% by rank), but Sap carries "suppress caster
+// procs" (SPELL_ATTR3_SUPPRESS_CASTER_PROCS, Attributes3 0x10000), so no proc of the rogue's can ever fire from a Sap and the speed never
+// came (PC run 12-07: Sap on Hogger, no 1329282). The Sap that lands casts it here instead. The spell_proc row of 2026_12_06_92 still
+// keeps the talent's own proc from firing on every cast.
+class classic_spell_rog_sap_quick_getaway : public SpellScript
+{
+    static constexpr uint32 SPELL_ROGUE_QUICK_GETAWAY = 1310728;
+    static constexpr uint32 SPELL_ROGUE_QUICK_GETAWAY_SPEED = 1329282;
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_ROGUE_QUICK_GETAWAY_SPEED }) && ValidateSpellEffect({ { SPELL_ROGUE_QUICK_GETAWAY, EFFECT_1 } });
+    }
+
+    void HandleHit(SpellEffIndex /*effIndex*/)
+    {
+        Unit* rogue = GetCaster();
+        if (!rogue)
+            return;
+
+        AuraEffect const* quickGetaway = rogue->GetAuraEffect(SPELL_ROGUE_QUICK_GETAWAY, EFFECT_1);
+        if (!quickGetaway || quickGetaway->GetAmountAsInt() <= 0)
+            return;
+
+        rogue->CastSpell(rogue, SPELL_ROGUE_QUICK_GETAWAY_SPEED, CastSpellExtraArgs(TRIGGERED_FULL_MASK).AddSpellBP0(quickGetaway->GetAmountAsInt()));
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(classic_spell_rog_sap_quick_getaway::HandleHit, EFFECT_0, SPELL_EFFECT_APPLY_AURA);
+    }
+};
+
 void AddSC_classic_rogue_abilities()
 {
     RegisterSpellScript(classic_spell_rog_blade_flurry);
@@ -631,4 +670,5 @@ void AddSC_classic_rogue_abilities()
     RegisterSpellScript(classic_spell_rog_revealed_flaw);
     RegisterSpellScriptWithArgs(classic_spell_rog_ability_chance, "classic_spell_rog_initiative", 0x00000700u);
     RegisterSpellScriptWithArgs(classic_spell_rog_ability_chance, "classic_spell_rog_improved_kick", 0x00000010u);
+    RegisterSpellScript(classic_spell_rog_sap_quick_getaway);
 }

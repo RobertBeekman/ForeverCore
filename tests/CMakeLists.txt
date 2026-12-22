@@ -57,6 +57,7 @@ if(NOT BUILD_PLAYERBOT_V2)
     ClassicArmorSwapGate.cpp
     ClassicArmorTypeFit.cpp
     ClassicBotCustomizationRoll.cpp
+    ClassicBotCreatorRules.cpp
     ClassicBotListedGroupPlan.cpp
     ClassicLfgRoleGap.cpp
     ClassicDungeonFinderPlan.cpp
@@ -75,6 +76,7 @@ if(NOT BUILD_PLAYERBOT_V2)
     ClassicPlacement.cpp
     ClassicWorldPvp.cpp
     ClassicTownErrand.cpp
+    ClassicAhLive.cpp
     AiWorkerPoolUnregister.cpp)
   foreach(_test_source ${TESTS_MODULE_ONLY_SOURCES})
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/game/${_test_source} PROPERTIES HEADER_FILE_ONLY TRUE)
@@ -96,6 +98,13 @@ target_include_directories(tests
 if(BUILD_PLAYERBOT_V2)
   target_compile_definitions(tests PRIVATE TESTS_HAVE_PLAYERBOT_V2)
   target_link_libraries(tests PRIVATE playerbot-v2)
+endif()
+
+# The Register Panel module's rules (src/modules/RegisterPanel) are only tested in a build with the module.
+if(BUILD_REGISTER_PANEL)
+  target_link_libraries(tests PRIVATE register-panel)
+else()
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/game/RegisterPanelRules.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
 endif()
 
 # game.lib uses extractor_common (Road corridors) when the tools are built; it reaches the test link line through game.

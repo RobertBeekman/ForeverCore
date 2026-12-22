@@ -765,6 +765,30 @@ LOCK TABLES `character_currency` WRITE;
 UNLOCK TABLES;
 
 --
+-- Table structure for table `character_classic_legacy_reset`
+--
+
+DROP TABLE IF EXISTS `character_classic_legacy_reset`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `character_classic_legacy_reset` (
+  `guid` bigint unsigned NOT NULL COMMENT 'characters.guid',
+  `cost` int unsigned NOT NULL DEFAULT '0' COMMENT 'copper paid for the last reset',
+  `time` bigint NOT NULL DEFAULT '0' COMMENT 'unix time of the last reset',
+  PRIMARY KEY (`guid`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Classic Legacy trees reset price of a character';
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `character_classic_legacy_reset`
+--
+
+LOCK TABLES `character_classic_legacy_reset` WRITE;
+/*!40000 ALTER TABLE `character_classic_legacy_reset` DISABLE KEYS */;
+/*!40000 ALTER TABLE `character_classic_legacy_reset` ENABLE KEYS */;
+UNLOCK TABLES;
+
+--
 -- Table structure for table `character_customizations`
 --
 

@@ -460,6 +460,9 @@ public:
             passenger->m_movementInfo.transport.guid = GetTransportGUID();
             passenger->m_movementInfo.transport.pos = offset;
             TC_LOG_DEBUG("entities.transport", "Object {} boarded transport {}.", passenger->GetName(), _owner.GetName());
+
+            if (Player* plr = passenger->ToPlayer())
+                BoardOwnersCompanions(plr);
         }
     }
 
@@ -472,10 +475,43 @@ public:
             TC_LOG_DEBUG("entities.transport", "Object {} removed from transport {}.", passenger->GetName(), _owner.GetName());
 
             if (Player* plr = passenger->ToPlayer())
+            {
                 plr->SetFallInformation(0, plr->GetPositionZ());
+                LeaveWithOwner(plr);
+            }
         }
 
         return this;
+    }
+
+    // Classic 1.60: an owner's pet, guardians and minions next to it ride the elevator with it (Thunder Bluff's Mesa Elevators), as
+    // Transport::BoardOwnersCompanions does for ships. Only the player was a passenger, so the pet kept following its owner's
+    // position in the world's frame and walked up through the air beside the lift (player report, 10 Dec). The reach is shorter
+    // than on a ship's pier: only a companion on the same floor next to its owner, so one left elsewhere is not lifted.
+    void BoardOwnersCompanions(Player* owner)
+    {
+        static constexpr float BoardingReach = 10.0f;
+        static constexpr float BoardingHeight = 3.0f;
+
+        for (Unit* controlled : owner->m_Controlled)
+        {
+            Creature* companion = controlled->ToCreature();
+            if (!companion || !companion->IsInWorld() || companion->GetMap() != _owner.GetMap() || companion->GetTransport()
+                || companion->GetVehicle() || companion->IsTotem() || companion->IsCharmed() || companion->GetOwnerGUID() != owner->GetGUID()
+                || !companion->IsWithinDist2d(owner, BoardingReach) || std::fabs(companion->GetPositionZ() - owner->GetPositionZ()) > BoardingHeight)
+                continue;
+
+            AddPassenger(companion, GetPositionOffsetTo(companion->GetPosition()));
+        }
+    }
+
+    // The same companions step off with their owner.
+    void LeaveWithOwner(Player* owner)
+    {
+        for (Unit* controlled : owner->m_Controlled)
+            if (Creature* companion = controlled->ToCreature())
+                if (companion->GetTransport() == this && companion->GetOwnerGUID() == owner->GetGUID())
+                    RemovePassenger(companion);
     }
 
     Position GetPositionWithOffset(Position const& offset) const override
@@ -2380,6 +2416,34 @@ void GameObject::Respawn()
     }
 }
 
+// A herb or ore node: a chest whose lock is opened by gathering (the Herbalism or Mining skill, or a spell that opens such a lock,
+// like the Tauren Cultivation twin's key spell 1312650). Anyone who can gather it may click it; a quest item in its loot is an extra
+// drop, not a gate. Live (1.60 sniffs): Peacebloom 3724 and Silverleaf 3725, whose loot holds the quest item Root Sample 5056, show
+// dynamic flags 0x8000 like the plain herbs (no conditional interaction) to players without that quest.
+static bool IsGatheringChest(GameObjectTemplate const* goInfo)
+{
+    if (goInfo->type != GAMEOBJECT_TYPE_CHEST)
+        return false;
+
+    LockEntry const* lock = sLockStore.LookupEntry(goInfo->GetLockId());
+    if (!lock)
+        return false;
+
+    auto isGatheringLockType = [](int32 lockType) { return lockType == LOCKTYPE_HERBALISM || lockType == LOCKTYPE_MINING; };
+    for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+    {
+        if (lock->Type[i] == LOCK_KEY_SKILL && isGatheringLockType(lock->Index[i]))
+            return true;
+
+        if (lock->Type[i] == LOCK_KEY_SPELL)
+            if (SpellInfo const* keySpell = sSpellMgr->GetSpellInfo(lock->Index[i], DIFFICULTY_NONE))
+                for (SpellEffectInfo const& effect : keySpell->GetEffects())
+                    if (effect.IsEffect(SPELL_EFFECT_OPEN_LOCK) && isGatheringLockType(effect.MiscValue))
+                        return true;
+    }
+    return false;
+}
+
 bool GameObject::HasConditionalInteraction() const
 {
     if (GetGOInfo()->GetQuestID())
@@ -2388,7 +2452,7 @@ bool GameObject::HasConditionalInteraction() const
     if (GetGoType() != GAMEOBJECT_TYPE_AURA_GENERATOR && GetGOInfo()->GetConditionID1())
         return true;
 
-    if (sObjectMgr->IsGameObjectForQuests(GetEntry()))
+    if (sObjectMgr->IsGameObjectForQuests(GetEntry()) && !IsGatheringChest(GetGOInfo()))
         return true;
 
     return false;
@@ -2432,6 +2496,10 @@ bool GameObject::ActivateToQuest(Player const* target) const
             // Chests become inactive while not ready to be looted
             if (getLootState() == GO_NOT_READY)
                 return false;
+
+            // a herb or ore node is not a quest object because of a quest item in its loot (see IsGatheringChest)
+            if (IsGatheringChest(GetGOInfo()))
+                return true;
 
             // Excavation Tools also drops the item that offers quest 86613.
             // Enable the first interaction before the collection objective exists.
@@ -2885,6 +2953,12 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 
             if (getLootState() != GO_ACTIVATED)
                 SetLootState(GO_ACTIVATED, player);
+
+            // A quest may ask to open or examine the chest itself (objective type GAMEOBJECT on this entry, e.g. Get the Goods
+            // 95322, Bloodsail Trunk 639870: live counts the open). Only goobers gave that credit, so such a quest stayed open.
+            // Same rule as the goober: a chest tied to a quest counts only while that quest is in progress.
+            if (!info->chest.questID || player->GetQuestStatus(info->chest.questID) == QUEST_STATUS_INCOMPLETE)
+                player->KillCreditGO(info->entry, GetGUID());
 
             // Send loot
             if (Loot* loot = GetLootForPlayer(player))
@@ -4837,6 +4911,15 @@ void GameObject::CreateModel()
         {
             case GAMEOBJECT_TYPE_DOOR:
                 m_model->DisableLosBlocking(GetGOInfo()->door.NotLOSBlocking);
+                break;
+            case GAMEOBJECT_TYPE_SPELL_FOCUS:
+                // WoW Forever: displays 327 and 2770 are the client's invisible marker models (the same small box, used by hidden
+                // spell foci, traps and triggers). A player cannot see such a spell focus and stands inside it to cast, so its box
+                // must not block line of sight. On dev the Mor Grayhoof and Isalien brazier spells (27184, 27190), cast from inside
+                // the 181046/181052 and 181047/181094 markers, failed line of sight to their trigger only through these boxes
+                // ("objects only" LOS no, map LOS yes), so the boss never came. Visible spell foci (anvils, forges, ...) still block.
+                if (GetGOInfo()->displayId == 327 || GetGOInfo()->displayId == 2770)
+                    m_model->DisableLosBlocking(true);
                 break;
             case GAMEOBJECT_TYPE_DESTRUCTIBLE_BUILDING:
             case GAMEOBJECT_TYPE_TRAPDOOR:

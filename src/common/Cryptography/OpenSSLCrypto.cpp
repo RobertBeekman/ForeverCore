@@ -28,10 +28,15 @@ void OpenSSLCrypto::threadsSetup([[maybe_unused]] boost::filesystem::path const&
     ValgrindRandomSetup();
 #endif
 
-#if TRINITY_PLATFORM == TRINITY_PLATFORM_WINDOWS
+#if TRINITY_PLATFORM == TRINITY_PLATFORM_WINDOWS || TRINITY_PLATFORM == TRINITY_PLATFORM_APPLE
+    // Windows and macOS packages carry the legacy provider next to the programs (Homebrew's OpenSSL keeps it in a versioned Cellar folder)
     if (!std::getenv("OPENSSL_MODULES"))
         OSSL_PROVIDER_set_default_search_path(nullptr, providerModulePath.string().c_str());
+#if TRINITY_PLATFORM == TRINITY_PLATFORM_WINDOWS
 #define OPENSSL_LEGACY_PROVIDER_FILENAME "legacy.dll"
+#else
+#define OPENSSL_LEGACY_PROVIDER_FILENAME "legacy.dylib"
+#endif
 #else
 #define OPENSSL_LEGACY_PROVIDER_FILENAME "legacy.so"
 #endif

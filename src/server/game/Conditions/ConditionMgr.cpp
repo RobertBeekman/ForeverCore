@@ -56,7 +56,14 @@
 #include "WorldSession.h"
 #include "WorldStateMgr.h"
 #include "WowTime.h"
+#include <limits>
 #include <random>
+
+namespace
+{
+// Bound for the visibility table owned by the process-wide ConditionMgr.
+uint32 MinVisibilityEntry = std::numeric_limits<uint32>::max();
+}
 
 char const* const ConditionMgr::StaticSourceTypeData[CONDITION_SOURCE_TYPE_MAX_DB_ALLOWED] =
 {
@@ -1317,7 +1324,11 @@ bool ConditionMgr::IsObjectMeetingTrainerSpellConditions(uint32 trainerId, uint3
 
 bool ConditionMgr::IsObjectMeetingVisibilityByObjectIdConditions(WorldObject const* obj, WorldObject const* seer) const
 {
-    auto itr = ConditionStore[CONDITION_SOURCE_TYPE_OBJECT_ID_VISIBILITY].find({ uint32(obj->GetTypeId()), int32(obj->GetEntry()), 0 });
+    uint32 const entry = obj->GetEntry();
+    if (entry < MinVisibilityEntry)
+        return true;
+
+    auto itr = ConditionStore[CONDITION_SOURCE_TYPE_OBJECT_ID_VISIBILITY].find({ uint32(obj->GetTypeId()), int32(entry), 0 });
     if (itr != ConditionStore[CONDITION_SOURCE_TYPE_OBJECT_ID_VISIBILITY].end())
     {
         TC_LOG_DEBUG("condition", "IsObjectMeetingVisibilityByObjectIdConditions: found conditions for objectType {} entry {} guid {}", obj->GetTypeId(), obj->GetEntry(), obj->GetGUID());
@@ -1457,6 +1468,9 @@ void ConditionMgr::LoadConditions(bool isReload)
             TC_LOG_ERROR("sql.sql", "{} has any ErrorType, ErrorTextId ({}) is set, set to 0!", cond, cond.ErrorTextId);
             cond.ErrorTextId = 0;
         }
+
+        if (cond.SourceType == CONDITION_SOURCE_TYPE_OBJECT_ID_VISIBILITY)
+            MinVisibilityEntry = std::min(MinVisibilityEntry, uint32(cond.SourceEntry));
 
         getOrInitConditions(cond.SourceType, { cond.SourceGroup, cond.SourceEntry, cond.SourceId })->emplace_back(std::move(cond));
         ++count;
@@ -2809,6 +2823,7 @@ void ConditionMgr::Clean()
     for (std::unordered_map<ConditionId, std::shared_ptr<std::vector<Condition>>>& conditionsMap : ConditionStore)
         conditionsMap.clear();
 
+    MinVisibilityEntry = std::numeric_limits<uint32>::max();
     SpellsUsedInSpellClickConditions.clear();
 }
 

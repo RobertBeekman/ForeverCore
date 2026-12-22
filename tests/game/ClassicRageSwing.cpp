@@ -52,3 +52,24 @@ TEST_CASE("Rage conversion is unchanged: damage / conversion * 7.5 dealt, * 2.5 
     CHECK(RageFromDamage(c60, 60.0f, true) == Catch::Approx(7.5f));
     CHECK(RageFromDamage(c60, 60.0f, false) == Catch::Approx(2.5f));
 }
+
+TEST_CASE("Classic.ForeverRage: a swing gives rage from its weapon speed as on live", "[ClassicRageSwing]")
+{
+    // live RageGained (tenths): 2.6 s one-hander 90-91, 3.4 s two-hander 153, crits exactly double
+    CHECK(ForeverSwingRage(2.6f, 3.5f, false, false, 0.0f) == Catch::Approx(9.1f));
+    CHECK(ForeverSwingRage(3.4f, 4.5f, false, false, 0.0f) == Catch::Approx(15.3f));
+    CHECK(ForeverSwingRage(3.4f, 4.5f, true, false, 0.0f) == Catch::Approx(30.6f));
+    // off hand: half (live 2.4 s off-hander 42, 1.9 s off-hander 33)
+    CHECK(ForeverSwingRage(2.4f, 3.5f, false, true, 0.0f) == Catch::Approx(4.2f));
+    CHECK(ForeverSwingRage(1.9f, 3.5f, false, true, 0.0f) == Catch::Approx(3.325f));
+    CHECK(ForeverSwingRage(1.9f, 3.5f, true, true, 0.0f) == Catch::Approx(6.65f));
+    // Dual Wield Specialization raises the off-hand share
+    CHECK(ForeverSwingRage(2.0f, 3.5f, false, true, 50.0f) == Catch::Approx(5.25f));
+}
+
+TEST_CASE("Classic.ForeverRage: bear form gives a flat rage a hit from the form's 2.5 s swing at the two-hand rate", "[ClassicRageSwing]")
+{
+    // live RageGained (tenths) from bears at levels 14-60, any weapon, hasted or not: 112/113 a hit, 224/225 on a crit
+    CHECK(ForeverSwingRage(2.5f, 4.5f, false, false, 0.0f) == Catch::Approx(11.25f));
+    CHECK(ForeverSwingRage(2.5f, 4.5f, true, false, 0.0f) == Catch::Approx(22.5f));
+}

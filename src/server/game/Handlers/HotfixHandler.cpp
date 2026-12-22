@@ -20,7 +20,38 @@
 #include "HotfixPackets.h"
 #include "Log.h"
 #include "MapUtils.h"
+#include "PrivateDbRecords.h"
 #include "World.h"
+#include <map>
+#include <mutex>
+#include <tuple>
+
+namespace
+{
+std::mutex PrivateLock;
+std::map<std::tuple<uint32, uint32, uint32>, std::vector<uint8>> PrivateRecords;    // (account, table, record)
+}
+
+void PrivateDbRecords::Set(uint32 accountId, uint32 tableHash, uint32 recordId, std::vector<uint8> data)
+{
+    std::lock_guard guard(PrivateLock);
+    PrivateRecords[{ accountId, tableHash, recordId }] = std::move(data);
+}
+
+std::optional<std::vector<uint8>> PrivateDbRecords::Get(uint32 accountId, uint32 tableHash, uint32 recordId)
+{
+    std::lock_guard guard(PrivateLock);
+    auto const it = PrivateRecords.find({ accountId, tableHash, recordId });
+    if (it == PrivateRecords.end())
+        return std::nullopt;
+    return it->second;
+}
+
+void PrivateDbRecords::Clear(uint32 accountId)
+{
+    std::lock_guard guard(PrivateLock);
+    std::erase_if(PrivateRecords, [accountId](auto const& e) { return std::get<0>(e.first) == accountId; });
+}
 
 namespace
 {
@@ -37,7 +68,18 @@ void WorldSession::HandleDBQueryBulk(WorldPackets::Hotfix::DBQueryBulk& dbQuery)
         dbReply.TableHash = dbQuery.TableHash;
         dbReply.RecordID = record.RecordID;
 
-        if (store && store->HasRecord(record.RecordID))
+        if (record.RecordID >= 1900000000u)
+            TC_LOG_DEBUG("network", "CMSG_DB_QUERY_BULK: {} asks table {:08X} record {} (private: {})", GetPlayerInfo(), dbQuery.TableHash,
+                record.RecordID, PrivateDbRecords::Get(GetAccountId(), dbQuery.TableHash, record.RecordID) ? "yes" : "no");
+
+        if (std::optional<std::vector<uint8>> mine = record.RecordID >= 1900000000u
+            ? PrivateDbRecords::Get(GetAccountId(), dbQuery.TableHash, record.RecordID) : std::nullopt)
+        {
+            dbReply.Status = DB2Manager::HotfixRecord::Status::Valid;
+            dbReply.Timestamp = GameTime::GetGameTime();
+            dbReply.Data.append(mine->data(), mine->size());
+        }
+        else if (store && store->HasRecord(record.RecordID))
         {
             dbReply.Status = DB2Manager::HotfixRecord::Status::Valid;
             dbReply.Timestamp = GameTime::GetGameTime();

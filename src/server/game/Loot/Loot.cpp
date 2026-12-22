@@ -962,6 +962,56 @@ bool Loot::HasAllowedLooter(ObjectGuid const& looter) const
     return _allowedLooters.find(looter) != _allowedLooters.end();
 }
 
+bool Loot::IsLootedExceptBotShares() const
+{
+    if (isLooted())
+        return true;
+
+    auto isBot = [](ObjectGuid const& guid)
+    {
+        Player const* player = ObjectAccessor::FindConnectedPlayer(guid);
+        return player && player->GetSession() && player->GetSession()->IsBot();
+    };
+
+    // the money: only left out when every player allowed to loot the corpse is a bot (a world bot's kill it never looted)
+    if (gold != 0)
+    {
+        if (_allowedLooters.empty())
+            return false;
+
+        for (ObjectGuid const& looter : _allowedLooters)
+            if (!isBot(looter))
+                return false;
+    }
+
+    // an item for anyone (counted once): only left out when every player allowed to take it is a bot
+    for (LootItem const& item : items)
+    {
+        if (item.freeforall || !item.is_counted || item.is_looted)
+            continue;
+
+        if (item.GetAllowedLooters().empty())
+            return false;
+
+        for (ObjectGuid const& looter : item.GetAllowedLooters())
+            if (!isBot(looter))
+                return false;
+    }
+
+    // a free-for-all share (a copy per player): only left out when it is a bot's
+    for (auto const& [looter, ffaItems] : PlayerFFAItems)
+    {
+        if (isBot(looter))
+            continue;
+
+        for (NotNormalLootItem const& ffaItem : *ffaItems)
+            if (!ffaItem.is_looted)
+                return false;
+    }
+
+    return true;
+}
+
 void Loot::generateMoneyLoot(uint32 minAmount, uint32 maxAmount)
 {
     if (maxAmount > 0)
@@ -1052,6 +1102,31 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
         FillNotNormalLootFor(lootOwner);
 
     return true;
+}
+
+// FillLoot gives the looters their access while it fills the items, so a corpse with only money (creature_template_difficulty
+// LootID 0 or a loot id without rows, GoldMin/GoldMax set) had no allowed looter and could not be opened by anyone. Same
+// access rules as FillLoot: the group members in reward range, or only the owner for personal loot.
+void Loot::FillLooterAccessWithoutItems(Player* lootOwner, bool personal)
+{
+    if (!lootOwner)
+        return;
+
+    Group const* group = lootOwner->GetGroup();
+    if (!personal && group)
+    {
+        if (loot_type == LOOT_CORPSE)
+            roundRobinPlayer = lootOwner->GetGUID();
+
+        for (GroupReference const& itr : group->GetMembers())
+        {
+            Player* member = itr.GetSource();
+            if (member->IsAtGroupRewardDistance(lootOwner))
+                FillNotNormalLootFor(member);
+        }
+    }
+    else
+        FillNotNormalLootFor(lootOwner);
 }
 
 // Inserts the item into the loot (called by LootTemplate processors)

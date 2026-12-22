@@ -28,6 +28,15 @@ TEST_CASE("Auto Shot waits half a second after the hunter stops or turns it on",
     CHECK(IsWindupDone(60000, 10000));   // standing still long ago: the swing timer alone decides
 }
 
+TEST_CASE("Auto Shot and a wand's Shoot have the wind-up, other spells do not", "[ClassicAutoShot]")
+{
+    CHECK(HasWindup(75));      // Auto Shot
+    CHECK(HasWindup(5019));    // Shoot (wands), beta notes of 16 Oct 2026
+    CHECK_FALSE(HasWindup(2764));   // Throw: instant, not a repeating attack
+    CHECK_FALSE(HasWindup(2480));   // Shoot Bow
+    CHECK_FALSE(HasWindup(0));
+}
+
 TEST_CASE("The wind-up is right across the wrap of the millisecond clock", "[ClassicAutoShot]")
 {
     uint32_t const still = 0xFFFFFF00u;

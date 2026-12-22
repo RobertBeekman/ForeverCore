@@ -125,6 +125,32 @@ namespace
 {
     // Set at startup and on every world tick; read by World::IsInWorldThread from any thread.
     std::atomic<std::thread::id> WorldThreadId{};
+
+    // The navmesh boxes no one walks (MMAP::NavClosedArea), before the first tile loads.
+    void LoadMMapClosedAreas(MMAP::MMapManager& mmmgr)
+    {
+        TC_LOG_INFO("server.loading", "Loading navmesh closed areas...");
+        std::unordered_map<uint32, std::vector<MMAP::NavClosedArea>> areas;
+        std::size_t count = 0;
+        if (PreparedQueryResult result = WorldDatabase.Query(WorldDatabase.GetPreparedStatement(WORLD_SEL_MMAP_CLOSED_AREAS)))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                MMAP::NavClosedArea const a{ fields[1].GetFloat(), fields[2].GetFloat(), fields[3].GetFloat(), fields[4].GetFloat(),
+                    fields[5].GetFloat(), fields[6].GetFloat() };
+                if (a.MinX > a.MaxX || a.MinY > a.MaxY || a.MinZ > a.MaxZ)
+                {
+                    TC_LOG_ERROR("sql.sql", "Table `mmap_closed_area`: a box on map {} has a minimum over its maximum, skipped", fields[0].GetUInt32());
+                    continue;
+                }
+                areas[fields[0].GetUInt32()].push_back(a);
+                ++count;
+            } while (result->NextRow());
+        }
+        mmmgr.SetClosedAreasThreadUnsafe(std::move(areas));
+        TC_LOG_INFO("server.loading", ">> Loaded {} navmesh closed areas", count);
+    }
 }
 
 bool World::IsInWorldThread()
@@ -188,6 +214,7 @@ World::World()
 
     _guidWarn = false;
     _guidAlert = false;
+    _guidAlertRestartPending = false;
     _warnDiff = 0;
     _warnShutdownTime = GameTime::GetGameTime();
 }
@@ -310,7 +337,7 @@ void World::TriggerGuidAlert()
     // Lock this only to prevent multiple maps triggering at the same time
     std::scoped_lock lock(_guidAlertLock);
 
-    DoGuidAlertRestart();
+    _guidAlertRestartPending = true;
     _guidAlert = true;
     _guidWarn = false;
 }
@@ -649,6 +676,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Instance.AhnQirajGatesOpen"sv, .DefaultValue = false, .Index = CONFIG_AQ_GATES_OPEN },
         { .Name = "Instance.BindOnEntry"sv, .DefaultValue = false, .Index = CONFIG_INSTANCE_BIND_ON_ENTRY },
         { .Name = "Instance.PersistRaidTrash"sv, .DefaultValue = false, .Index = CONFIG_INSTANCE_PERSIST_RAID_TRASH },
+        { .Name = "Instance.KeepDungeonProgress"sv, .DefaultValue = false, .Index = CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS, .Reloadable = false },
         { .Name = "Instance.MoltenCoreHoundsLinked"sv, .DefaultValue = false, .Index = CONFIG_MC_CORE_HOUNDS_LINKED },
         { .Name = "Instance.MoltenCoreSkipRunes"sv, .DefaultValue = false, .Index = CONFIG_MC_SKIP_RUNES },
         { .Name = "Instance.NefarianCapAdds"sv, .DefaultValue = false, .Index = CONFIG_BWL_NEFARIAN_CAP_ADDS },
@@ -727,8 +755,9 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Loot.SharedEncounterLoot"sv, .DefaultValue = true, .Index = CONFIG_LOOT_SHARED_ENCOUNTER_LOOT },
         { .Name = "Load.Locales"sv, .DefaultValue = true, .Index = CONFIG_LOAD_LOCALES },
         { .Name = "Classic.MountIndoorsRules"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_MOUNT_INDOORS_RULES },
+        { .Name = "Classic.ShapeshiftIndoorsRules"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_SHAPESHIFT_INDOORS_RULES },
         { .Name = "Classic.SecuredBagSlotsForAll"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_SECURED_BAG_SLOTS_FOR_ALL },
-        { .Name = "Classic.ForeverCreatureHealth"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH },
+        { .Name = "Classic.ForeverCreatureHealth"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH },
         { .Name = "Classic.ForeverKillXp"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_FOREVER_KILL_XP },
         { .Name = "Classic.DungeonCarryXpBlock"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_DUNGEON_CARRY_XP_BLOCK },
         { .Name = "Classic.AutoEquipNewBags"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_AUTO_EQUIP_NEW_BAGS },
@@ -740,6 +769,8 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Pathfinding.PreferRoads"sv, .DefaultValue = false, .Index = CONFIG_PATHFINDING_PREFER_ROADS },
         { .Name = "Classic.Hardcore"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_HARDCORE, .Reloadable = false },
         { .Name = "Classic.PetGearScaling"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_PET_GEAR_SCALING },
+        { .Name = "Transmog.IgnoreLevelRequirement"sv, .DefaultValue = false, .Index = CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT },
+        { .Name = "Classic.ForeverRage"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_RAGE },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<uint32, INT_CONFIG_VALUE_COUNT> ints =
@@ -952,7 +983,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.Respawn.Level21to30Pct"sv, .DefaultValue = 85, .Index = CONFIG_CLASSIC_RESPAWN_LEVEL_21_30_PCT, .Min = 10, .Max = 1000 },
         { .Name = "Classic.Respawn.Level31to60Pct"sv, .DefaultValue = 100, .Index = CONFIG_CLASSIC_RESPAWN_LEVEL_31_60_PCT, .Min = 10, .Max = 1000 },
         { .Name = "Classic.CreatureHealth.RaiseFromLevel"sv, .DefaultValue = 20, .Index = CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_FROM_LEVEL, .Min = 1, .Max = 59 },
-        { .Name = "Classic.CreatureHealth.RaiseAt60Pct"sv, .DefaultValue = 20, .Index = CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_AT_60_PCT, .Max = 200 },
+        { .Name = "Classic.CreatureHealth.RaiseAt60Pct"sv, .DefaultValue = 0, .Index = CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_AT_60_PCT, .Max = 200 },
         { .Name = "Classic.EnemyDamage.OutdoorPct"sv, .DefaultValue = 20, .Index = CONFIG_CLASSIC_ENEMY_DAMAGE_OUTDOOR_PCT, .Max = 200 },
         { .Name = "Classic.EnemyDamage.HighDungeonPct"sv, .DefaultValue = 10, .Index = CONFIG_CLASSIC_ENEMY_DAMAGE_HIGH_DUNGEON_PCT, .Max = 200 },
         { .Name = "Forever.DayCycle.Speed"sv, .DefaultValue = 1, .Index = CONFIG_FOREVER_DAY_CYCLE_SPEED, .Min = DayCycle::MinSpeed, .Max = DayCycle::MaxSpeed, .Reloadable = false },
@@ -1019,6 +1050,9 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.PetGearScaling.DemonIntPct"sv, .DefaultValue = 0.3f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_INT, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.DemonManaRegenPct"sv, .DefaultValue = 1.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_REGEN, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.DemonHealingDonePct"sv, .DefaultValue = 0.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_HEALING, .Min = 0.0f, .Max = 1.0f },
+        // Classic.ForeverRage: rage per normal hit for each second of weapon speed (measured on live)
+        { .Name = "Classic.ForeverRage.OneHandPerSpeed"sv, .DefaultValue = 3.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND, .Min = 0.0f, .Max = 20.0f },
+        { .Name = "Classic.ForeverRage.TwoHandPerSpeed"sv, .DefaultValue = 4.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_TWO_HAND, .Min = 0.0f, .Max = 20.0f },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<float, MAX_RATES> rates =
@@ -1099,7 +1133,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Rate.MoveSpeed"sv, .DefaultValue = 1.0f, .Index = RATE_MOVESPEED, .Min = 0.01f },
         { .Name = "Rate.MoveSpeed.Creature"sv, .DefaultValue = 1.0f, .Index = RATE_MOVESPEED_CREATURE, .Min = 0.01f },
         { .Name = "Rate.Corpse.Decay.Looted"sv, .DefaultValue = 0.5f, .Index = RATE_CORPSE_DECAY_LOOTED },
-        { .Name = "Rate.PetHappiness.Decay"sv, .DefaultValue = 1.0f, .Index = RATE_PET_HAPPINESS_DECAY, .Min = 0.0f, .Max = 2.0f },
+        { .Name = "Rate.PetHappiness.Decay"sv, .DefaultValue = 0.0f, .Index = RATE_PET_HAPPINESS_DECAY, .Min = 0.0f, .Max = 2.0f },
         { .Name = "DurabilityLoss.OnDeath"sv, .DefaultValue = 10.0f, .Index = RATE_DURABILITY_LOSS_ON_DEATH, .Min = 0.0f, .Max = 100.0f },
         { .Name = "DurabilityLossChance.Damage"sv, .DefaultValue = 0.5f, .Index = RATE_DURABILITY_LOSS_DAMAGE, .Min = 0.0f },
         { .Name = "DurabilityLossChance.Absorb"sv, .DefaultValue = 0.5f, .Index = RATE_DURABILITY_LOSS_ABSORB, .Min = 0.0f },
@@ -1335,7 +1369,11 @@ void World::LoadConfigSettings(bool reload)
         { 70, 1 }, { 242, 1 }, { 247, 1 },
         // new in the official 70338 sniffs; without them the 70338 client fails ASSERTSAFE(isRuleActive) in
         // PremadeGroupFinderStyleUtils.cpp (group finder) and crashed later in the same session
-        { 251, 1 }, { 252, 1 }, { 253, 0 } })
+        { 251, 1 }, { 252, 1 }, { 253, 0 },
+        // live 1.60.1 sends eight more (sniffs 1-2 Dec 2026, builds 71139-71346). Suspected cause of the pet tab differing from
+        // live (Baraburil, Natacha 12-14): ours shows no loyalty level after the pet's name, armor 0, damage 1-1, 0% crit and no
+        // attack power or haste lines; live shows all of them. The rules' names are not known, so all eight go in as live sends them.
+        { 249, 500 }, { 255, 1 }, { 259, 1 }, { 262, 0 }, { 265, 1 }, { 267, 3 }, { 271, 1 }, { 275, 1 } })
         _gameRules.push_back({ .Rule = ::GameRule(rule), .Value = value });
     _gameRules.push_back({ .Rule = ::GameRule(200), .Value = 0.5f });
 
@@ -1504,6 +1542,7 @@ bool World::SetInitialWorldSettings()
 
     MMAP::MMapManager* mmmgr = MMAP::MMapManager::instance();
     mmmgr->InitializeThreadUnsafe(mapData);
+    LoadMMapClosedAreas(*mmmgr);
 
     ///- Initialize static helper structures
     AIRegistry::Initialize();
@@ -1566,6 +1605,7 @@ bool World::SetInitialWorldSettings()
     // Must be called before `respawn` data
     TC_LOG_INFO("server.loading", "Loading instances...");
     sMapMgr->InitInstanceIds();
+    sInstanceLockMgr.LoadDungeonProgress(); // before Load(): its stale respawn sweep must spare the kept dungeons
     sInstanceLockMgr.Load();
 
     TC_LOG_INFO("server.loading", "Loading Localization strings...");
@@ -2635,6 +2675,9 @@ void World::Update(uint32 diff)
         m_timers[WUPDATE_GUILDSAVE].Reset();
         sGuildMgr->SaveGuilds();
     }
+
+    if (_guidAlertRestartPending.exchange(false))
+        DoGuidAlertRestart();
 
     // Check for shutdown warning
     if (_guidWarn && !_guidAlert)

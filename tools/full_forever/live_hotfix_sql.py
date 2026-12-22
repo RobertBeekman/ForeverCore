@@ -185,6 +185,11 @@ def main():
             continue
         data_rows.append((hashes[t], rec, status))
         if status == 1:
+            if t.lower() not in hotfix_tables:
+                # a table the server has no hotfix table for (no DB2 store: SpellDescriptionVariables): the server can't hold the
+                # record, but it hands hotfix_blob records of unknown stores to clients as they are (DB2Manager::LoadHotfixData)
+                blobs.append((hashes[t], rec, data))
+                continue
             r = decode(sch, t, data, rec)
             r['VerifiedBuild'] = build
             rows.setdefault(t, []).append(r)

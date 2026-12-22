@@ -7,6 +7,7 @@ The look (static/theme.css, static/app.js) is shared with the planned GM portal.
 
 Usage:
   py -3 support_server.py [config.json]                      run the site (default config: support_site.json next to this file)
+  py -3 support_server.py --check-config [config.json]       validate TLS and database read access, then exit
   py -3 support_server.py --make-token <bnetAccountId> <realmId> [config.json]
                                                               issue a 1 hour test token and print the URL (desktop browser test)
 Account page (/account): Battle.net account, game accounts, characters on every realm, and the authenticator (TOTP, any
@@ -14,6 +15,9 @@ authenticator app). bnetserver asks for its code at login; secured accounts get 
 Shop (/shop): shop points, premium status, selling gold on the Gold Market (premium accounts; ".shop goldlist" through RA).
 Shop admin (/staff/shop, staff level >= shop_admin_level): products and tabs of the in-game Store, Gold Market listings,
 accounts (points, premium, Gold Market bans), the service fee. Product changes are pushed with ".shop reload" on every realm.
+Public realm status (/realms): set public_realms.ids to the configured realm IDs you want to publish. The page is disabled
+when this list is empty or absent. Optional join_url and discord_url accept HTTPS URLs or same-site paths.
+Status is read from the realm registry and cached for 15 seconds.
 
 Needs: pip install pymysql segno
 """
@@ -353,6 +357,9 @@ LOGO = ('<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2
 CFG = {}
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
+PUBLIC_REALM_CACHE = ((), 0, {})
+PUBLIC_REALM_LOCK = threading.Lock()
+PUBLIC_REALM_REFRESH_SECONDS = 15
 
 
 def log(*args):
@@ -431,6 +438,58 @@ def characters_db(realm_id):
 def realm_name(realm_id):
     row = query_one(auth_db(), 'SELECT name FROM realmlist WHERE id = %s', (realm_id,))
     return row['name'] if row else 'Realm %s' % realm_id
+
+
+def public_realm_ids():
+    settings = CFG.get('public_realms')
+    ids = settings.get('ids') if isinstance(settings, dict) else None
+    if not isinstance(ids, list):
+        return ()
+    return tuple(dict.fromkeys(r for r in ids if type(r) is int and r > 0 and realm_cfg(r)))
+
+
+def public_realm_statuses(realm_ids):
+    global PUBLIC_REALM_CACHE
+    with PUBLIC_REALM_LOCK:
+        cached_ids, expires, previous = PUBLIC_REALM_CACHE
+        if cached_ids == realm_ids and time.monotonic() < expires:
+            return previous
+
+        placeholders = ', '.join(['%s'] * len(realm_ids))
+        try:
+            rows = query(auth_db(), 'SELECT id, name, flag FROM realmlist WHERE id IN (%s)' % placeholders, realm_ids)
+        except pymysql.MySQLError:
+            log('public realm status: could not read the realm registry')
+            rows = []
+
+        checked = time.time()
+        registered = {row['id']: row for row in rows}
+        statuses = {}
+        for realm_id in realm_ids:
+            row = registered.get(realm_id)
+            if row is not None and row['flag'] is not None:
+                statuses[realm_id] = (row['name'], 'offline' if int(row['flag']) & 2 else 'online', checked)
+            else:
+                last_name, _, last_checked = previous.get(realm_id, ('Realm %d' % realm_id, None, None))
+                statuses[realm_id] = (last_name, 'unknown', last_checked)
+        PUBLIC_REALM_CACHE = (realm_ids, time.monotonic() + PUBLIC_REALM_REFRESH_SECONDS, statuses)
+        return statuses
+
+
+def community_url(value):
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    if '\\' in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if value.startswith('/') and not value.startswith('//'):
+            return value
+        if url.scheme == 'https' and url.hostname and url.username is None and url.password is None:
+            return value
+    except ValueError:
+        pass
+    return None
 
 
 def account_characters(realm_id, account_id):
@@ -630,6 +689,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.verify()
             if path == '/armory' or path.startswith('/armory/'):
                 return self.armory(path)
+            if path == '/realms':
+                return self.public_realms(method)
             if path == '/favicon.ico':
                 return self.send(404, b'', 'text/plain')
             if path.startswith('/service/'):
@@ -703,8 +764,8 @@ class Handler(BaseHTTPRequestHandler):
         value = self.cookies[name].value if name in self.cookies else default
         return value if value in allowed else default
 
-    def page(self, title, body, lead='', status=200, section='Support', head='', heading=True):
-        s = self.session
+    def page(self, title, body, lead='', status=200, section='Support', head='', heading=True, public=False):
+        s = None if public else self.session
         theme = self.cookie('fs_theme', ('dark', 'light'), 'dark')
         size = self.cookie('fs_size', ('s', 'm', 'l'), 'm')
         server = esc(CFG.get('server_name', 'Forever'))
@@ -729,6 +790,8 @@ class Handler(BaseHTTPRequestHandler):
                 esc(realm_name(s['realm'])),
                 '<div class="row"><span class="dot off"></span>%s<span class="v">%s</span></div>' % ('Character', esc(char['name'])) if char else '')
         items.append(('/armory', 'search', 'Armory', 0))
+        if public_realm_ids():
+            items.append(('/realms', 'pin', 'Realm status', 0))
         current = self.route_path + ('?category=bug' if self.query.get('category') == 'bug' else '')
         links = []
         for item in items:
@@ -745,6 +808,9 @@ class Handler(BaseHTTPRequestHandler):
 
         sizes = ''.join('<button type="button" data-set-size="%s" class="%s" title="%s">%s</button>' % (
             k, 'on' if k == size else '', t, l) for k, l, t in (('s', 'A-', 'Smaller text'), ('m', 'A', 'Normal text'), ('l', 'A+', 'Larger text')))
+        brand_href = '/' if s or section == 'Support' else '/armory'
+        if public:
+            brand_href = '/realms'
         # the game's Help window (BlizzardBrowser, 963 x 602) gets a compact layout
         ingame = ' data-ingame="1"' if 'WorldOfWarcraft/' in (self.headers.get('User-Agent') or '') else ''
         doc = ('<!doctype html><html lang="en" data-theme="%s" data-size="%s"' + ingame + '><head><meta charset="utf-8">'
@@ -754,7 +820,7 @@ class Handler(BaseHTTPRequestHandler):
                '<div class="main"><div class="top"><span class="crumb">%s</span><div class="tools"><div class="seg">%s</div>'
                '<button type="button" class="icon-btn" data-toggle-theme title="Light / dark">%s</button></div></div>'
                '<main class="content">%s%s%s</main></div></div></body></html>') % (
-            theme, size, esc(title), server, esc(section), head, '/' if s or section == 'Support' else '/armory', LOGO, server, esc(section),
+            theme, size, esc(title), server, esc(section), head, brand_href, LOGO, server, esc(section),
             nav, foot, crumb, sizes, icon('sun'), '<h1>%s</h1>' % esc(title) if heading else '', '<p class="lead">%s</p>' % lead if lead else '', body)
         self.send(status, doc.encode('utf-8'))
 
@@ -1286,16 +1352,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.page('Not found', '<p class="muted">That page does not exist.</p>', status=404, section='Armory')
 
     def armory_search(self):
+        realm_id = self.query.get('realm')
+        if realm_id is not None and not realm_cfg(realm_id):
+            return self.page('Not found', '<p class="muted">That realm does not exist.</p>', status=404, section='Armory')
         q = ' '.join(self.query.get('q', '').split())[:60]
-        form = ('<form method="get" action="/armory" class="armory-search"><input type="search" name="q" value="%s" placeholder="Name, surname or both" '
-                'maxlength="60" autofocus><button class="btn primary" type="submit">%sSearch</button></form>') % (esc(q), icon('search', 'i sm'))
+        realm_field = '<input type="hidden" name="realm" value="%s">' % esc(realm_id) if realm_id is not None else ''
+        form = ('<form method="get" action="/armory" class="armory-search">%s<input type="search" name="q" value="%s" '
+                'placeholder="Name, surname or both" maxlength="60" autofocus><button class="btn primary" type="submit">%sSearch</button></form>') % (
+                    realm_field, esc(q), icon('search', 'i sm'))
         if len(q) < 2:
-            return self.page('Armory', form, 'Look up any character on %s: type a name, a surname, or both.' % esc(CFG.get('server_name', 'Forever')),
+            location = 'the selected realm' if realm_id is not None else CFG.get('server_name', 'Forever')
+            return self.page('Armory', form, 'Look up any character on %s: type a name, a surname, or both.' % esc(location),
                              section='Armory')
         first, _, last = q.partition(' ')
         like = lambda s: s.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
         results = []
-        for realm_id in CFG['realms']:
+        realm_ids = (realm_id,) if realm_id is not None else CFG['realms']
+        for realm_id in realm_ids:
             if last:
                 where, args = 'name LIKE %s AND surname LIKE %s', (like(first), like(last))
             else:
@@ -1319,6 +1392,34 @@ class Handler(BaseHTTPRequestHandler):
         else:
             body = form + panel('', '<div class="empty">No character found for "%s".</div>' % esc(q), flush=True)
         self.page('Armory', body, section='Armory')
+
+    def public_realms(self, method):
+        realm_ids = public_realm_ids()
+        if not realm_ids:
+            return self.send(404, b'Not found', 'text/plain')
+        if method != 'GET':
+            return self.send(405, b'Method not allowed', 'text/plain', [('Allow', 'GET')])
+
+        labels = {'online': ('Online', 'green'), 'offline': ('Offline', 'red'), 'unknown': ('Status unknown', 'amber')}
+        cards = []
+        for realm_id, (name, status, checked) in public_realm_statuses(realm_ids).items():
+            label, color = labels[status]
+            timestamp = 'No successful check yet'
+            if checked is not None:
+                timestamp = 'Last verified %s' % time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(checked))
+            details = ('<p><span class="tag %s">%s</span></p><p class="muted">%s</p>'
+                       '<a class="btn" href="/armory?realm=%d">Browse Armory</a>') % (color, label, timestamp, realm_id)
+            cards.append(panel(esc(name), details, cls='realm-card'))
+
+        community = []
+        for key, label in (('join_url', 'How to join'), ('discord_url', 'Discord')):
+            href = community_url(CFG['public_realms'].get(key))
+            if href:
+                community.append('<a class="btn" href="%s">%s</a>' % (esc(href), label))
+        body = '<div class="tiles">%s</div>' % ''.join(cards)
+        if community:
+            body += '<nav class="realm-links" aria-label="Community links">%s</nav>' % ''.join(community)
+        self.page('Realm status', body, section='Realms', public=True)
 
     def armory_character(self, realm_id, name):
         if str(realm_id) not in CFG['realms']:
@@ -2136,6 +2237,13 @@ class TLSServer(ThreadingHTTPServer):
 
 def main():
     args = sys.argv[1:]
+    if args and args[0] == '--check-config':
+        if len(args) > 2:
+            sys.exit('Usage: support_server.py --check-config [config.json]')
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)  # embedded Python does not put the script's folder on sys.path
+        from support_preflight import check_config
+        sys.exit(check_config(args[1] if len(args) == 2 else os.path.join(HERE, 'support_site.json'), pymysql))
     if args and args[0] == '--make-token':
         load_config(args[3] if len(args) > 3 else os.path.join(HERE, 'support_site.json'))
         return make_token(int(args[1]), int(args[2]))

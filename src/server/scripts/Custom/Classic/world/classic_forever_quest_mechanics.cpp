@@ -524,6 +524,70 @@ private:
     bool _arrived;
 };
 
+/*######
+## 92169 Paying Back the Pact / 93584 Cult Closure: Blackthorne's Ward 1326056
+######*/
+
+// Blackthorne's Ward is on the Blackthorne Pact (Cultist 249551, Adept 264570, Courier 264508, Priest 275174) and on Ve'han 267182, and
+// on live nothing hurts them until the Staff of the Mountain (267079, Remove Protection 1279523) takes it off. Its client effect is
+// MOD_DAMAGE_TAKEN -100 on every school, which this core reads as the Classic flat reduction, capped at half of each hit
+// (Unit::MeleeDamageBonusTaken): the warded mobs took half damage and the bots grinding Hyjal fought them to the death (54 bot deaths
+// in 15 minutes on dev, 2026-12-06). While the ward is on, the target is immune to damage of every school. INFERRED from the quest
+// text and players' quest comments ("they can only be hurt after the staff"): a live sniff of a staffed cultist would confirm it.
+class classic_spell_forever_blackthorne_ward : public AuraScript
+{
+    void HandleApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        GetTarget()->ApplySpellImmune(GetId(), IMMUNITY_DAMAGE, SPELL_SCHOOL_MASK_ALL, true);
+    }
+
+    void HandleRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        GetTarget()->ApplySpellImmune(GetId(), IMMUNITY_DAMAGE, SPELL_SCHOOL_MASK_ALL, false);
+    }
+
+    void Register() override
+    {
+        AfterEffectApply += AuraEffectApplyFn(classic_spell_forever_blackthorne_ward::HandleApply, EFFECT_0, SPELL_AURA_MOD_DAMAGE_TAKEN,
+            AURA_EFFECT_HANDLE_REAL);
+        AfterEffectRemove += AuraEffectRemoveFn(classic_spell_forever_blackthorne_ward::HandleRemove, EFFECT_0, SPELL_AURA_MOD_DAMAGE_TAKEN,
+            AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
+/*######
+## 95432 Rise Up!: Ogre Miner 260995
+######*/
+
+// The talk option and its text are live (menu 90260995, sql/custom/world/2026_12_11_42). The quest carries live's
+// "no credit for proxy" flag, so the recruit credit must name the miner; a bare SmartAI kill credit never counts.
+// A recruited miner leaves and is back 30 s later (INFERRED: live does not show what a recruited miner does).
+enum RiseUp
+{
+    QUEST_RISE_UP                   = 95432,
+    MENU_OGRE_MINER_RECRUIT         = 90260995,
+    NPC_OGRE_MINER_RECRUITED_CREDIT = 260417
+};
+
+struct classic_npc_forever_rise_up_ogre_miner : public ScriptedAI
+{
+    classic_npc_forever_rise_up_ogre_miner(Creature* creature) : ScriptedAI(creature) { }
+
+    bool OnGossipSelect(Player* player, uint32 menuId, uint32 /*gossipListId*/) override
+    {
+        if (menuId != MENU_OGRE_MINER_RECRUIT)
+            return false;
+
+        CloseGossipMenuFor(player);
+        if (!OnQuest(player, QUEST_RISE_UP))
+            return true;
+
+        player->KilledMonsterCredit(NPC_OGRE_MINER_RECRUITED_CREDIT, me->GetGUID());
+        me->DespawnOrUnsummon(2s, 30s);
+        return true;
+    }
+};
+
 void AddSC_classic_forever_quest_mechanics()
 {
     RegisterCreatureAI(classic_npc_forever_area_denial_skunk);
@@ -537,4 +601,6 @@ void AddSC_classic_forever_quest_mechanics()
     RegisterSpellScript(classic_spell_forever_explosive_runeshard);
     RegisterCreatureAI(classic_npc_forever_vaxug_firefure);
     RegisterCreatureAI(classic_npc_forever_void_path_eye);
+    RegisterSpellScript(classic_spell_forever_blackthorne_ward);
+    RegisterCreatureAI(classic_npc_forever_rise_up_ogre_miner);
 }

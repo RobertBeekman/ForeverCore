@@ -19,6 +19,7 @@
 // Field Repair Bot 74A schematic: teaches spell 22704 to engineers (skill >= 300)
 
 #include "ScriptMgr.h"
+#include "ClassicCampPlacements.h"
 #include "AreaTrigger.h"
 #include "AreaTriggerAI.h"
 #include "Battleground.h"
@@ -26,6 +27,7 @@
 #include "GameObject.h"
 #include "GameObjectAI.h"
 #include "GridNotifiersImpl.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "SharedDefines.h"
 #include "Creature.h"
@@ -38,6 +40,8 @@
 #include <array>
 #include <list>
 #include <set>
+
+using namespace ClassicCamp;
 
 /*######
 ## go_field_repair_bot_74A
@@ -88,15 +92,20 @@ enum CampfireRest
     SPELL_FOCUS_CAMPFIRE        = 4
 };
 
-static constexpr float CAMPFIRE_RANGE = 15.0f;      // sitting this close to the fire (same as HandleStandStateChangeOpcode)
+// The Great Outdoors (95998, 96101, 96604-96608) credit, client criteria trees (Criteria/CriteriaTree/ModifierTree DB2):
+// "Sit near the campfire" = complete hidden quest 98289 while the rest aura 1289723 is on (or emote 86, the typed /sit).
+// "Gain the Boosted Rest buff" = ANY of { gain aura 1229451, complete hidden quest 99582 while the rest aura is on }.
+// Neither hidden quest is in any client or server quest table; the server completes them. INFERRED: 98289 when a rest starts
+// (the one moment its aura condition is new), 99582 when a minute of rest at the camp gives Boosted Rest.
+enum CampTutorialQuests
+{
+    QUEST_CAMP_TUTORIAL_SIT         = 98289,
+    QUEST_CAMP_TUTORIAL_BOOSTED     = 99582
+};
+
 // the Basic Campfire of the adventurer camps (Goldshire, Brill, Kharanos, Razor Hill, Bloodhoof, Dolanaar, Zephras Isle): a fixed
 // spawn, unlike a player's fire (summoned, no spawn id)
 static constexpr uint32 GO_BASIC_CAMPFIRE = 529161;
-// features this close to the resting player count: Camp Benefits 1229741 finds them with its area effects 1 and 2 (creatures and
-// gameobjects round the caster's spot, radius index 9 = 20 yards), not round the fire
-static constexpr float CAMP_FEATURE_RANGE = 20.0f;
-static constexpr uint32 NPC_REAGENT_BOT = 242498;
-static constexpr uint32 SPELL_REAGENT_BOT = 1307266;
 
 // Camp features -> their "Boosted ..." buff. The features are the gameobjects summoned by the placement spells (1307229 Camp Chair,
 // 1307254 Lodestone, ... effect 50); only Chair, Lodestone and Mana Well have templates so far (sniffed next to the camping
@@ -321,10 +330,27 @@ class classic_spell_campfire_rest : public AuraScript
 
         if (target->IsSitState())
             target->CastSpell(target, SPELL_CAMPFIRE_REST, true);
+
+        // Boosted Rest lasts an hour (duration index 42). A player who already had it (sat at a camp before taking The Great
+        // Outdoors, or an earlier try) only got it refreshed, and a refresh is no "gain aura": the objective never completed, the
+        // rest just ran out and started again (Discord, Gohaun 2026-12-10, row 654). The client tree's second branch is the
+        // hidden quest 99582 with the rest aura on, so it is completed here, after the next rest has started.
+        if (buffs.contains(SPELL_BOOSTED_REST))
+            if (Player* player = target->ToPlayer())
+                player->UpdateCriteria(CriteriaType::CompleteQuest, QUEST_CAMP_TUTORIAL_BOOSTED);
+    }
+
+    // every rest that starts counts for "Sit near the campfire", also one started again by AfterRemove while the player sits on:
+    // a player who took the quest while already resting got no credit until they stood up and sat down again
+    void AfterApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        if (Player* player = GetTarget()->ToPlayer())
+            player->UpdateCriteria(CriteriaType::CompleteQuest, QUEST_CAMP_TUTORIAL_SIT);
     }
 
     void Register() override
     {
+        AfterEffectApply += AuraEffectApplyFn(classic_spell_campfire_rest::AfterApply, EFFECT_0, SPELL_AURA_ANY, AURA_EFFECT_HANDLE_REAL);
         AfterEffectRemove += AuraEffectRemoveFn(classic_spell_campfire_rest::AfterRemove, EFFECT_0, SPELL_AURA_ANY, AURA_EFFECT_HANDLE_REAL);
     }
 };
@@ -333,67 +359,16 @@ class classic_spell_campfire_rest : public AuraScript
 ## classic_spell_camp_feature_placement (the camp feature spells, "Requires a Campfire nearby")
 ######*/
 
-// A player's campfire "allows ... the placement of up to $s1 additional camp features" (70707 client texts: Basic Campfire 1307227
-// effect 0 = 3, Journeyman 1307252 = 5, Expert 1307237 = 10). Nothing counted them, so any number could be placed (Azeldof,
-// 2026-11-02). A feature counts for the fire it stands near. The higher tier features "may be placed over" a lower one "to replace
-// it": that one is removed and the count stays the same. A campfire that is part of the world (no spell made it) has no limit.
-struct CampPlacement
-{
-    uint32 SpellId;
-    std::array<uint32, 2> Replaces;     // camp feature gameobjects this one may be placed over
-};
-
-static constexpr CampPlacement CampPlacements[] =
-{
-    { 1307229, { } },                   // Camp Chair
-    { 1307230, { } },                   // Camp Tent
-    { 1307234, { } },                   // Enchanted Lute
-    { 1307239, { } },                   // Faction Banner
-    { 1307240, { } },                   // Faction Banner
-    { 1307244, { } },                   // First Aid Kit
-    { 1307245, { } },                   // Fish Bowl
-    { 1307251, { } },                   // Incense Candle
-    { 1307254, { } },                   // Lodestone
-    { 1307259, { } },                   // Mana Well
-    { SPELL_REAGENT_BOT, { } },          // Reagent Bot
-    { 1307223, { 651952 } },            // Arcane Salvager, over an Enchanted Lute
-    { 1307242, { 651948 } },            // Fermenter, over a Mana Well
-    { 1307243, { 612275 } },            // Field Guide, over a Camp Chair
-    { 1307246, { 651954 } },            // Fishing Hut, over a Fish Bowl
-    { 1307247, { 651954 } },            // Fishing Rack, over a Fish Bowl
-    { 1307248, { 651955 } },            // Greenhouse, over an Incense Candle
-    { 1307255, { 612350, 612351 } },    // Loom, over a Faction Banner
-    { 1307261, { 651950 } },            // Master Forge, over a Sharpening Wheel
-    { 1307264, { 651956 } },            // Molten Foundry, over a Lodestone
-    { 1307265, { 651953 } },            // Plague Doctor's Laboratory, over a First Aid Kit
-    // the Sharpening Wheel and the profession features were missing, so they did not count against the fire's limit and one placed
-    // over its basic feature did not replace it (Discord, Sagiroth 2026-11-25). What each replaces is its "May be placed over" text
-    // (70399 client). Cookie's Feast and the Iron Oven need a Cooking Fire, not a Campfire, so they are not counted here.
-    { 1307392, { } },                   // Sharpening Wheel
-    { 1307174, { } },                   // Anarchist's Workbench
-    { 1307175, { 651950 } },            // Anvil, over a Sharpening Wheel
-    { 1307172, { 651948 } },            // Alchemy Laboratory, over a Mana Well
-    { 1307176, { 651952 } },            // Arcane Forge, over an Enchanted Lute
-    { 1307386, { 651956 } },            // Rock Garden, over a Lodestone
-    { 1307395, { 528996 } },            // Tanning Rack, over a Camp Tent
-    { 1307391, { 528996 } },            // Sewing Machine, over a Camp Tent
-    { 1307393, { 612350, 612351 } },    // Spinning Wheel, over a Faction Banner
-    { 1307397, { 612275 } },            // Trapper's Workbench, over a Camp Chair
-    { 1307396, { 651953 } },            // Toxin Study, over a First Aid Kit
-};
-
-static CampPlacement const* FindCampPlacement(uint32 spellId)
-{
-    for (CampPlacement const& placement : CampPlacements)
-        if (placement.SpellId == spellId)
-            return &placement;
-    return nullptr;
-}
-
 class classic_spell_camp_feature_placement : public SpellScript
 {
-    // the player's feature next to 'fire' that this one is placed over, nullptr if none
-    GameObject* FindReplaced(GameObject* fire) const
+    // a camp feature creature: alive and made by one of the placement spells (not a world NPC of the same entry)
+    static bool IsCampFeatureCreature(Creature const* creature)
+    {
+        return creature->IsAlive() && FindCampPlacement(*creature->m_unitData->CreatedBySpell);
+    }
+
+    // the player's feature next to 'fire' that this one is placed over (a gameobject or a creature), nullptr if none
+    WorldObject* FindReplaced(GameObject* fire) const
     {
         CampPlacement const* placement = FindCampPlacement(GetSpellInfo()->Id);
         if (!placement)
@@ -404,11 +379,34 @@ class classic_spell_camp_feature_placement : public SpellScript
                 if (GameObject* old = fire->FindNearestGameObject(entry, CAMP_FEATURE_RANGE))
                     if (old->GetSpellId())
                         return old;
+        if (placement->ReplacesNpc)
+            if (Creature* old = fire->FindNearestCreature(placement->ReplacesNpc, CAMP_FEATURE_RANGE))
+                if (IsCampFeatureCreature(old))
+                    return old;
         return nullptr;
+    }
+
+    // can the server make this creature: a template with a model it can load (Creature::InitEntry needs creature_model_info for it)
+    static bool CanMakeCreature(uint32 entry)
+    {
+        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
+        if (!creature || !creature->GetFirstValidModel())
+            return false;
+        for (CreatureModel const& model : creature->Models)
+            if (model.CreatureDisplayID && !sObjectMgr->GetCreatureModelInfo(model.CreatureDisplayID))
+                return false;
+        return true;
     }
 
     SpellCastResult CheckCast()
     {
+        // A feature whose creature the server cannot make summons nothing: Repair Bot 254695 has no template (no capture of it so
+        // far), the Seed Hybridizer's model 142196 is not in our data (dev 2026-12-10: "invalid model 142196 ... can't load"). It would
+        // take the feature it is placed over away and leave nothing (and spend the cast), so it is refused until the data is there.
+        for (SpellEffectInfo const& effect : GetSpellInfo()->GetEffects())
+            if (effect.IsEffect(SPELL_EFFECT_SUMMON) && !CanMakeCreature(uint32(effect.MiscValue)))
+                return SPELL_FAILED_ERROR;
+
         GameObject* fire = FindCampfire(GetCaster());
         if (!fire || !fire->GetSpellId())   // no fire: the spell's own focus check says so; world campfires have no limit
             return SPELL_CAST_OK;
@@ -428,11 +426,11 @@ class classic_spell_camp_feature_placement : public SpellScript
             if (object->isSpawned() && FindCampPlacement(object->GetSpellId()))
                 ++placed;
 
-        // The Reagent Bot placement spell creates a creature.
-        std::list<Creature*> reagentBots;
-        fire->GetCreatureListWithEntryInGrid(reagentBots, NPC_REAGENT_BOT, CAMP_FEATURE_RANGE);
-        for (Creature const* bot : reagentBots)
-            if (bot->IsAlive() && *bot->m_unitData->CreatedBySpell == SPELL_REAGENT_BOT)
+        // The Reagent Bot, Repair Bot and Seed Hybridizer placement spells create a creature.
+        std::list<Creature*> creatures;
+        fire->GetCreatureListWithEntryInGrid(creatures, 0, CAMP_FEATURE_RANGE);
+        for (Creature const* creature : creatures)
+            if (IsCampFeatureCreature(creature))
                 ++placed;
 
         return placed >= limit ? SPELL_FAILED_TOO_MANY_OF_ITEM : SPELL_CAST_OK;
@@ -441,8 +439,13 @@ class classic_spell_camp_feature_placement : public SpellScript
     void RemoveReplaced()
     {
         if (GameObject* fire = FindCampfire(GetCaster()))
-            if (GameObject* old = FindReplaced(fire))
-                old->DespawnOrUnsummon();
+            if (WorldObject* old = FindReplaced(fire))
+            {
+                if (GameObject* go = old->ToGameObject())
+                    go->DespawnOrUnsummon();
+                else if (Creature* creature = old->ToCreature())
+                    creature->DespawnOrUnsummon();
+            }
     }
 
     void Register() override
@@ -550,14 +553,15 @@ class classic_spell_plainsrunning : public AuraScript
             return;
         }
 
-        if (!target->isMoving())
+        // On a flight path the gryphon moves, not the player: counts as standing still (Discord 12-19: it built up in flight).
+        if (!target->isMoving() || target->IsInFlight())
         {
             _movingSeconds = 0;
             RemoveStacks(target, 1);
             return;
         }
 
-        if (++_movingSeconds < secondsPerStack)
+        if (++_movingSeconds < uint32(secondsPerStack))
             return;
 
         _movingSeconds = 0;
@@ -569,7 +573,9 @@ class classic_spell_plainsrunning : public AuraScript
                 speed->RefreshDuration();
         }
         else
-            target->CastSpell(target, SPELL_PLAINSRUNNING_SPEED, true);
+            // Put on without a cast, as live does: live captures (1-11 Dec) show the speed aura only in aura updates, never in a
+            // spell go, while ours sent a cast each time a tauren started moving (~30 an hour per tauren bot in Orgrimmar).
+            target->AddAura(SPELL_PLAINSRUNNING_SPEED, target);
     }
 
     void Register() override

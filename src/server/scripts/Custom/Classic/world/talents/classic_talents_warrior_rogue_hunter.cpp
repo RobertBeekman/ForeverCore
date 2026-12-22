@@ -76,7 +76,6 @@ enum ClassicWarriorRogueHunterTalents
     SPELL_ROGUE_SEAL_FATE_COMBO_POINT           = 14189,
     SPELL_ROGUE_CUTTHROAT_BUFF                  = 462707,
     SPELL_ROGUE_REMORSELESS                     = 14143,    // +crit on the next Sinister Strike, Backstab, Ambush, Mutilate or Ghostly Strike, 1 charge
-    SPELL_ROGUE_QUIETUS                         = 1310728,
     SPELL_ROGUE_SHIV                            = 424799,
     SPELL_ROGUE_SHIV_STRIKE                     = 424800,
     SPELL_ROGUE_POISONED_KNIFE                  = 425012,
@@ -177,11 +176,16 @@ class classic_spell_warr_stance_rage : public AuraScript
     }
 };
 
-// 12317 - Enrage (talent): "Gives you a 30% chance to deal $m1% increased Physical damage for 12 sec after being the victim of any
-// damaging attack." The 30% is the talent proc chance (client data); the buff is the vanilla Enrage 12880 (physical damage done) with the
-// rank amount.
+// 12317 - Enrage (talent): "Gives you a $m2% chance to deal $m1% increased Physical damage after being the victim of any damaging attack, and a
+// $h% chance to deal $m3% increased Physical damage after being the victim of a Critical Strike. Lasts $12880d." WoW Forever hotfix of 15 Dec
+// 2026: 30% for 2/4/6/8/10% on any hit, 100% for 5/10/15/20/25% on a critical strike, and "Enrage from being critically struck is only
+// overwritten by the weaker Enrage if the remaining duration is less than 3 seconds". Live push 114967 moved the 30% from the talent's
+// proc chance (now 100) into effect 1; the script still cast the buff on every damaging hit. Effect 0 is the any-hit amount, effect 2 the
+// critical one (rank curves 129640 / 129641; without them 2.5 times effect 0, live's ratio at every rank). The buff is the vanilla Enrage 12880.
 class classic_spell_warr_enrage_talent : public AuraScript
 {
+    static constexpr int32 KEEP_STRONGER_MS = 3 * IN_MILLISECONDS;
+
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
         return ValidateSpellInfo({ SPELL_WARRIOR_ENRAGE_BUFF });
@@ -197,14 +201,33 @@ class classic_spell_warr_enrage_talent : public AuraScript
     {
         PreventDefaultAction();
 
-        AuraEffect const* talent = GetEffect(EFFECT_0);
-        if (!talent || talent->GetAmountAsInt() <= 0)
+        AuraEffect const* anyHit = GetEffect(EFFECT_0);
+        if (!anyHit || anyHit->GetAmountAsInt() <= 0)
             return;
 
+        int32 amount = 0;
+        if (eventInfo.GetHitMask() & PROC_HIT_CRITICAL)
+        {
+            AuraEffect const* critical = GetEffect(EFFECT_2);
+            amount = critical && critical->GetAmountAsInt() > 0 ? critical->GetAmountAsInt() : anyHit->GetAmountAsInt() * 5 / 2;
+        }
+        else
+        {
+            AuraEffect const* chance = GetEffect(EFFECT_1);
+            if (!roll_chance(chance && chance->GetAmountAsInt() > 0 ? chance->GetAmountAsInt() : 30))
+                return;
+            amount = anyHit->GetAmountAsInt();
+        }
+
         Unit* warrior = GetTarget();
-        warrior->CastSpell(warrior, SPELL_WARRIOR_ENRAGE_BUFF, CastSpellExtraArgs(talent)
+        if (Aura const* current = warrior->GetAura(SPELL_WARRIOR_ENRAGE_BUFF))
+            if (AuraEffect const* currentEffect = current->GetEffect(EFFECT_0))
+                if (currentEffect->GetAmountAsInt() > amount && current->GetDuration() >= KEEP_STRONGER_MS)
+                    return;
+
+        warrior->CastSpell(warrior, SPELL_WARRIOR_ENRAGE_BUFF, CastSpellExtraArgs(anyHit)
             .SetTriggeringSpell(eventInfo.GetProcSpell())
-            .AddSpellBP0(talent->GetAmount()));
+            .AddSpellBP0(amount));
     }
 
     void Register() override
@@ -407,7 +430,7 @@ class classic_spell_warr_flurry_buff : public AuraScript
 
 // 12322 - Unbridled Wrath (talent): "Gives you a $m1% chance to generate an additional Rage point when you deal melee damage with a weapon."
 // The client talent triggers 12964 (one rage) with the spell's own 100% proc chance; the rank (aura amount) is the chance.
-// WoW Forever: only white swings (Windfury Totem's strike is an extra white swing here), Heroic Strike and each target a Cleave lands on
+// WoW Forever: only white swings, Windfury Totem's strike (8516, 10608, 10610), Heroic Strike and each target a Cleave lands on
 // roll it (hotfix of 16 Nov: "now activates from Cleave and Heroic Strike"; wowsims/forever, MIT, docs/evidence EV-0148: white swings
 // 1,241 of 2,109, Heroic Strike 248 of 402, Windfury Totem 16 of 27, Cleave 0.60 a target; Shield Slam 0 of 977, Revenge 0 of 601,
 // Thunder Clap 0 of 2,238, Retaliation, Victory Rush and Shield Bash none). The 70959 client data let only white swings through
@@ -425,7 +448,8 @@ class classic_spell_warr_unbridled_wrath : public AuraScript
     bool CheckProc(ProcEventInfo& eventInfo)
     {
         // a white swing has no spell; Heroic Strike and Cleave are the warrior's on-next-swing abilities
-        if (SpellInfo const* spellInfo = eventInfo.GetSpellInfo(); spellInfo && !spellInfo->IsNextMeleeSwingSpell())
+        if (SpellInfo const* spellInfo = eventInfo.GetSpellInfo(); spellInfo && !spellInfo->IsNextMeleeSwingSpell()
+            && spellInfo->Id != 8516 && spellInfo->Id != 10608 && spellInfo->Id != 10610)
             return false;
 
         AuraEffect const* talent = GetEffect(EFFECT_0);
@@ -2052,7 +2076,15 @@ struct classic_npc_hunter_hawk : public CreatureAI
     {
         Unit* victim = me->GetVictim();
         if (victim && Fightable(victim))
+        {
+            // The summon lands already attacking (AfterCast of the summon spell), but CreatureAI::JustAppeared then clears the motion
+            // and makes it follow the hunter, because a player's guardian has no threat list and so counts as not engaged. The hawk
+            // kept its victim and swung only while that enemy stood next to it: one hit, then back at the hunter's side (row 590,
+            // dev probe 12-11: victim set, melee state on, follow movement, 3-19 yd from the enemy for the rest of its 18 s).
+            if (!me->HasUnitState(UNIT_STATE_LOST_CONTROL) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                me->GetMotionMaster()->MoveChase(victim);
             return;
+        }
 
         Unit* next = nullptr;
         if (Unit* target = ObjectAccessor::GetUnit(*me, _target); target && Fightable(target))
@@ -2155,9 +2187,6 @@ class classic_spell_hun_dismiss_pet_hawks : public SpellScript
 ######*/
 
 // 1223755 - Focused Fire (hunter): "Increases all damage you and your pet deal by $s1% while your pet is active."
-// 1310728 - Quietus (rogue): "Your Sinister Strike, Ghostly Strike, and Hemorrhage abilities cause $m1% more damage against targets
-// below $m2% health." (rogue family flags 0x2 Sinister Strike, 0x4000000 Ghostly Strike, 0x2000000 Hemorrhage; Shiv and Poisoned Knife
-// "benefit from all talents that modify Sinister Strike")
 class classic_unit_talent_damage_mods : public UnitScript
 {
 public:
@@ -2223,22 +2252,6 @@ public:
         return 0.0f;
     }
 
-    static float GetQuietusPct(Unit const* target, Unit const* attacker, SpellInfo const* spellInfo)
-    {
-        if (!target || !attacker || !spellInfo || !attacker->IsPlayer() || spellInfo->SpellFamilyName != SPELLFAMILY_ROGUE)
-            return 0.0f;
-
-        if (!(spellInfo->SpellFamilyFlags[0] & 0x06000002) && spellInfo->Id != SPELL_ROGUE_SHIV_STRIKE && spellInfo->Id != SPELL_ROGUE_POISONED_KNIFE_STRIKE)
-            return 0.0f;
-
-        AuraEffect const* bonus = attacker->GetAuraEffect(SPELL_ROGUE_QUIETUS, EFFECT_0);
-        AuraEffect const* threshold = attacker->GetAuraEffect(SPELL_ROGUE_QUIETUS, EFFECT_1);
-        if (!bonus || !threshold || !target->HealthBelowPct(float(threshold->GetAmount())))
-            return 0.0f;
-
-        return float(bonus->GetAmount());
-    }
-
     void ModifyMeleeDamage(Unit* /*target*/, Unit* attacker, uint32& damage) override
     {
         if (float pct = GetFocusedFirePct(attacker); pct > 0.0f)
@@ -2247,12 +2260,12 @@ public:
             AddPct(damage, pct);
     }
 
-    void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo) override
+    void ModifySpellDamageTaken(Unit* /*target*/, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/) override
     {
         if (damage <= 0)
             return;
 
-        float pct = GetFocusedFirePct(attacker) + GetQuietusPct(target, attacker, spellInfo);
+        float pct = GetFocusedFirePct(attacker);
         if (pct > 0.0f)
             AddPct(damage, pct);
     }
@@ -2561,7 +2574,7 @@ void AddSC_classic_talents_warrior_rogue_hunter()
     RegisterSpellScript(classic_spell_hun_lone_wolf);
     RegisterSpellScript(classic_spell_talent_ability_proc_chance);
 
-    // Focused Fire, Quietus
+    // Focused Fire
     new classic_unit_talent_damage_mods();
     new classic_warrior_talent_data_log();
     new classic_talent_coverage_log();

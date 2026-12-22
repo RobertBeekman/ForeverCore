@@ -323,7 +323,11 @@ void PoolGroup<T>::SpawnObject(SpawnedPoolData& spawns, uint32 limit, uint64 tri
         }
     }
 
-    // Fill the remaining slots with random selections from the rest of the candidates.
+    // Fill the remaining slots with random selections from the rest of the candidates: the equal-chanced ones only. A chanced
+    // object comes out of its roll or not at all, or a pool whose chances add up to less than 100 (a dungeon rare at 2% against
+    // a common mob) spawned its rare most of the time: three Scarlet Monastery graveyard rares in one run (Discord 12-12).
+    if (!ExplicitlyChanced.empty())
+        std::erase_if(candidates, [](PoolObject const& candidate) { return candidate.chance > 0; });
     uint32 remainingCount = count - rolledObjects.size();
     if (remainingCount > 0 && !candidates.empty())
     {
@@ -892,10 +896,33 @@ std::unique_ptr<SpawnedPoolData> PoolMgr::InitPoolsForMap(Map* map)
         for (uint32 poolId : *poolIds)
             SpawnPool(*spawnedPoolData, poolId);
 
+    std::vector<uint32> eventPoolIds;
+    {
+        std::lock_guard<std::mutex> lock(mEventSpawnedPoolsLock);
+        if (std::set<uint32> const* running = Trinity::Containers::MapGetValuePtr(mEventSpawnedPoolsPerMap, spawnedPoolData->GetMap()->GetId()))
+            eventPoolIds.assign(running->begin(), running->end());
+    }
+
+    for (uint32 poolId : eventPoolIds)
+        SpawnPool(*spawnedPoolData, poolId);
+
     return spawnedPoolData;
 }
 
-PoolTemplateData const* PoolMgr::GetPoolTemplate(uint16 pool_id) const
+void PoolMgr::SetEventPoolSpawned(uint32 pool_id, bool spawned)
+{
+    PoolTemplateData const* poolTemplate = GetPoolTemplate(pool_id);
+    if (!poolTemplate)
+        return;
+
+    std::lock_guard<std::mutex> lock(mEventSpawnedPoolsLock);
+    if (spawned)
+        mEventSpawnedPoolsPerMap[poolTemplate->MapId].insert(pool_id);
+    else if (std::set<uint32>* running = Trinity::Containers::MapGetValuePtr(mEventSpawnedPoolsPerMap, poolTemplate->MapId))
+        running->erase(pool_id);
+}
+
+PoolTemplateData const* PoolMgr::GetPoolTemplate(uint32 pool_id) const
 {
     return Trinity::Containers::MapGetValuePtr(mPoolTemplate, pool_id);
 }

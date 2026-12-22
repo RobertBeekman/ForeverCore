@@ -30,11 +30,15 @@ namespace
 {
     enum ClassicMaliciaSpells : uint32
     {
+        // Spell ids as live Forever casts them (EG Link combat logs, 7 kills): Call of the Grave 17831, Corruption 18376,
+        // Flash Heal 17843, Renew 8362, Heal 15586 (the healing-touch slot) and Slow 13747. The VMaNGOS ids
+        // 11672/10917/10929/9889 never show there.
         SPELL_CALLOFGRAVES         = 17831,
-        SPELL_CORRUPTION           = 11672,
-        SPELL_FLASHHEAL            = 10917,
-        SPELL_RENEW                = 10929,
-        SPELL_HEALINGTOUCH         = 9889
+        SPELL_CORRUPTION           = 18376,
+        SPELL_FLASHHEAL            = 17843,
+        SPELL_RENEW                = 8362,
+        SPELL_HEALINGTOUCH         = 15586,
+        SPELL_SLOW                 = 13747
     };
 }
 
@@ -54,6 +58,7 @@ struct classic_boss_instructor_malicia : public ScriptedAI
         _healingTouchTimer = 25000;
         _flashCounter = 0;
         _touchCounter = 0;
+        _slowTimer = 6000; // live: two or three a fight; timer INFERRED from cast counts
     }
 
     void Reset() override
@@ -89,6 +94,14 @@ struct classic_boss_instructor_malicia : public ScriptedAI
         }
         else
             _corruptionTimer -= diff;
+
+        if (_slowTimer < diff)
+        {
+            DoCastSelf(SPELL_SLOW); // hits the enemies around her
+            _slowTimer = 15000;
+        }
+        else
+            _slowTimer -= diff;
 
         if (_renewTimer < diff)
         {
@@ -146,6 +159,7 @@ private:
     uint32 _healingTouchTimer;
     uint32 _flashCounter;
     uint32 _touchCounter;
+    uint32 _slowTimer;
 };
 
 void AddSC_classic_boss_instructor_malicia()

@@ -28,10 +28,12 @@ namespace
 {
     enum ClassicWyrmthalakData : uint32
     {
-        SPELL_BLASTWAVE            = 11130,
-        SPELL_SHOUT                = 23511,
-        SPELL_CLEAVE               = 20691,
-        SPELL_KNOCKAWAY            = 20686,
+        // What live Forever casts (EG Link combat logs, 5 kills): Cleave 15663, Sweeping Slam 12887 and Demoralizing
+        // Shout 16244, about once a fight. The VMaNGOS set (Blast Wave 11130, Shout 23511, Cleave 20691, Knock Away
+        // 20686) never shows there, so Blast Wave is gone and the others use the live ids.
+        SPELL_SHOUT                = 16244,
+        SPELL_CLEAVE               = 15663,
+        SPELL_SWEEPINGSLAM         = 12887,
 
         NPC_SPIRESTONE_WARLORD     = 9216,
         NPC_SMOLDERTHORN_BERSERKER = 9268
@@ -53,10 +55,9 @@ struct classic_boss_overlord_wyrmthalak : public ScriptedAI
 
     void Initialize()
     {
-        _blastWaveTimer = 20000;
         _shoutTimer     = 2000;
         _cleaveTimer    = 6000;
-        _knockawayTimer = 12000;
+        _sweepingSlamTimer = 12000;
         _summoned = false;
         _pulledByPet = false;
 
@@ -111,18 +112,10 @@ struct classic_boss_overlord_wyrmthalak : public ScriptedAI
         // Prevent players from pulling Wyrmthalak into UBRS
         LeashIfOutOfCombatArea(diff);
 
-        if (_blastWaveTimer < diff)
-        {
-            DoCastSelf(SPELL_BLASTWAVE);
-            _blastWaveTimer = 20000;
-        }
-        else
-            _blastWaveTimer -= diff;
-
         if (_shoutTimer < diff)
         {
             DoCastSelf(SPELL_SHOUT);
-            _shoutTimer = 10000;
+            _shoutTimer = 30000; // live: about once a fight (the shout lasts 30 s); timer INFERRED from cast counts
         }
         else
             _shoutTimer -= diff;
@@ -135,13 +128,13 @@ struct classic_boss_overlord_wyrmthalak : public ScriptedAI
         else
             _cleaveTimer -= diff;
 
-        if (_knockawayTimer < diff)
+        if (_sweepingSlamTimer < diff)
         {
-            DoCastSelf(SPELL_KNOCKAWAY);
-            _knockawayTimer = 14000;
+            DoCastVictim(SPELL_SWEEPINGSLAM); // frontal cone
+            _sweepingSlamTimer = 14000;
         }
         else
-            _knockawayTimer -= diff;
+            _sweepingSlamTimer -= diff;
 
         // Summon two Beserks
         if (!_summoned && me->GetHealthPct() < 51.0f)
@@ -154,10 +147,9 @@ struct classic_boss_overlord_wyrmthalak : public ScriptedAI
     }
 
 private:
-    uint32 _blastWaveTimer;
     uint32 _shoutTimer;
     uint32 _cleaveTimer;
-    uint32 _knockawayTimer;
+    uint32 _sweepingSlamTimer;
     bool _summoned;
     bool _pulledByPet;
     uint32 _leashCheckTimer;

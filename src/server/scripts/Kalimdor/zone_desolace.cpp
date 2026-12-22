@@ -49,6 +49,7 @@ enum DyingKodo
     SPELL_KODO_KOMBO_ITEM           = 18153,
     SPELL_KODO_KOMBO_PLAYER_BUFF    = 18172,
     SPELL_KODO_KOMBO_DESPAWN_BUFF   = 18377,
+    SPELL_KODO_KOMBO_DESPAWN        = 18269, // 18377 triggers it on the kodo after 5 minutes
     SPELL_KODO_KOMBO_GOSSIP         = 18362
 
 };
@@ -60,17 +61,38 @@ public:
 
     struct npc_aged_dying_ancient_kodoAI : public ScriptedAI
     {
-        npc_aged_dying_ancient_kodoAI(Creature* creature) : ScriptedAI(creature) { }
+        npc_aged_dying_ancient_kodoAI(Creature* creature) : ScriptedAI(creature), _smeedCheckTimer(1s) { }
+
+        void ArriveAtSmeed(Creature* smeed)
+        {
+            me->GetMotionMaster()->Clear();
+            DoCast(me, SPELL_KODO_KOMBO_GOSSIP, true);
+            smeed->AI()->Talk(SAY_SMEED_HOME);
+        }
 
         void MoveInLineOfSight(Unit* who) override
         {
             if (who->GetEntry() == NPC_SMEED && me->IsWithinDistInMap(who, 10.0f) && !me->HasAura(SPELL_KODO_KOMBO_GOSSIP))
-            {
-                me->GetMotionMaster()->Clear();
-                DoCast(me, SPELL_KODO_KOMBO_GOSSIP, true);
                 if (Creature* smeed = who->ToCreature())
-                    smeed->AI()->Talk(SAY_SMEED_HOME);
+                    ArriveAtSmeed(smeed);
+        }
+
+        void UpdateAI(uint32 diff) override
+        {
+            // A tamed kodo that follows its player up to Smeed while he stands still gets no sight event of him in every
+            // case (dev 12-11: kodos stood 6-8 yd from him and never turned in), so it also looks for him once a second.
+            if (me->GetEntry() == NPC_TAMED_KODO && !me->HasAura(SPELL_KODO_KOMBO_GOSSIP))
+            {
+                _smeedCheckTimer -= Milliseconds(diff);
+                if (_smeedCheckTimer <= 0s)
+                {
+                    _smeedCheckTimer = 1s;
+                    if (Creature* smeed = me->FindNearestCreature(NPC_SMEED, 10.0f))
+                        ArriveAtSmeed(smeed);
+                }
             }
+
+            ScriptedAI::UpdateAI(diff);
         }
 
         void SpellHit(WorldObject* caster, SpellInfo const* spellInfo) override
@@ -108,19 +130,28 @@ public:
                 me->setActive(false);
                 me->DespawnOrUnsummon(60s);
             }
+            else if (spellInfo->Id == SPELL_KODO_KOMBO_DESPAWN && me->GetEntry() == NPC_TAMED_KODO)
+            {
+                // A tamed kodo that was not brought to Smeed in time goes away; its spawn comes back wild.
+                me->DespawnOrUnsummon();
+            }
         }
 
         bool OnGossipHello(Player* player) override
         {
             if (player->HasAura(SPELL_KODO_KOMBO_PLAYER_BUFF) && me->HasAura(SPELL_KODO_KOMBO_DESPAWN_BUFF))
             {
-                player->TalkedToCreature(me->GetEntry(), ObjectGuid::Empty);
+                // The quest counts Tamed Kodos as a monster objective ("Kodos Tamed" 0/5), so a talk-to credit never reaches it.
+                player->KilledMonsterCredit(NPC_TAMED_KODO);
                 player->RemoveAurasDueToSpell(SPELL_KODO_KOMBO_PLAYER_BUFF);
             }
 
             SendGossipMenuFor(player, player->GetGossipTextId(me), me->GetGUID());
             return true;
         }
+
+    private:
+        Milliseconds _smeedCheckTimer;
     };
 
     CreatureAI* GetAI(Creature* creature) const override

@@ -109,6 +109,7 @@ enum ClassicDireMaulEncounterBosses : uint32
     CDMAUL_ENC_GORDOK = 16,
     CDMAUL_ENC_HELNURATH = 17,
     CDMAUL_ENC_TSUZEE = 18,
+    CDMAUL_ENC_ISALIEN = 19,
     CDMAUL_ENC_MAX
 };
 
@@ -132,7 +133,9 @@ constexpr ClassicDungeonBossEntry ClassicDireMaulEncounterBossEntries[] =
     { CDMAUL_ENC_CHORUSH, 14324 }, // Cho'Rush the Observer
     { CDMAUL_ENC_GORDOK, 11501 }, // King Gordok
     { CDMAUL_ENC_HELNURATH, 14506 }, // Lord Hel'nurath
-    { CDMAUL_ENC_TSUZEE, 11467 } // Tsu'zee
+    { CDMAUL_ENC_TSUZEE, 11467 }, // Tsu'zee
+    { CDMAUL_ENC_ISALIEN, 16097 }, // Isalien (Dungeon Set 2 summon, client 71346)
+    { CDMAUL_ENC_ISALIEN, 16098, CLASSIC_DUNGEON_BOSS_ENGAGE_ONLY } // Empyrean, her pet
 };
 }
 
@@ -167,7 +170,8 @@ public:
                 { CDMAUL_ENC_CHORUSH, {{ 367 }} },
                 { CDMAUL_ENC_GORDOK, {{ 368 }} },
                 { CDMAUL_ENC_HELNURATH, {{ 2793 }} },
-                { CDMAUL_ENC_TSUZEE, {{ 2794 }} }
+                { CDMAUL_ENC_TSUZEE, {{ 2794 }} },
+                { CDMAUL_ENC_ISALIEN, {{ 3759 }} }
             };
             LoadDungeonEncounterData(encounters);
             m_auiEncounter.fill(0);
@@ -1268,7 +1272,9 @@ struct classic_npc_gordok_brute : public ScriptedAI
 
         if (m_uiPummel_Timer < diff)
         {
-            if (me->GetHealthPct() > 30.0f && me->GetVictim()->IsNonMeleeSpellCast(true))
+            // Bruising Blow above can kill the victim in this same update, which clears it (ForeverCore #541, pjerra)
+            Unit* victim = me->GetVictim();
+            if (me->GetHealthPct() > 30.0f && victim && victim->IsNonMeleeSpellCast(true))
                 if (DoCastVictim(SPELL_PUMMEL) == SPELL_CAST_OK)
                     m_uiPummel_Timer = urand(8000, 10000);
         }
@@ -1435,7 +1441,9 @@ struct classic_boss_guards : public ScriptedAI
         // Shield Bash
         if (m_uiShieldBash_Timer < diff)
         {
-            if (me->GetVictim()->IsNonMeleeSpellCast(true))
+            // Shield Charge above can kill the victim in this same update, which clears it (ForeverCore #541, pjerra)
+            Unit* victim = me->GetVictim();
+            if (victim && victim->IsNonMeleeSpellCast(true))
             {
                 if (DoCastVictim(SPELL_SHIELD_BASH) == SPELL_CAST_OK)
                     m_uiShieldBash_Timer = urand(10000, 15000);
@@ -2199,7 +2207,8 @@ struct classic_boss_alzzin_the_wildshaper : public ScriptedAI
                 // Wither
                 if (m_uiWitherTimer < diff)
                 {
-                    if (!me->GetVictim()->HasAura(SPELL_WITHER) && DoCastVictim(SPELL_WITHER) == SPELL_CAST_OK)
+                    Unit* victim = me->GetVictim();
+                    if (victim && !victim->HasAura(SPELL_WITHER) && DoCastVictim(SPELL_WITHER) == SPELL_CAST_OK)
                         m_uiWitherTimer = urand(8000, 10000);
                 }
                 else
@@ -2220,7 +2229,8 @@ struct classic_boss_alzzin_the_wildshaper : public ScriptedAI
                 // Mangle
                 if (m_uiMangleTimer < diff)
                 {
-                    if (!me->GetVictim()->HasAura(SPELL_MANGLE) && DoCastVictim(SPELL_MANGLE) == SPELL_CAST_OK)
+                    Unit* victim = me->GetVictim();
+                    if (victim && !victim->HasAura(SPELL_MANGLE) && DoCastVictim(SPELL_MANGLE) == SPELL_CAST_OK)
                         m_uiMangleTimer = urand(8000, 10000);
                 }
                 else
@@ -2422,7 +2432,8 @@ struct classic_boss_magister_kalendris : public ScriptedAI
         // Shadow Word Pain
         if (m_uiShadowWordPainTimer < diff)
         {
-            if (!me->GetVictim()->HasAura(SPELL_SHADOW_WORD_PAIN) && DoCastVictim(SPELL_SHADOW_WORD_PAIN) == SPELL_CAST_OK)
+            Unit* victim = me->GetVictim();
+            if (victim && !victim->HasAura(SPELL_SHADOW_WORD_PAIN) && DoCastVictim(SPELL_SHADOW_WORD_PAIN) == SPELL_CAST_OK)
                 m_uiShadowWordPainTimer = urand(9000, 11000);
         }
         else

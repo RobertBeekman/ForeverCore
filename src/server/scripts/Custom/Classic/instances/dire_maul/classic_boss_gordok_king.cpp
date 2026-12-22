@@ -128,10 +128,11 @@ struct classic_boss_king_gordok : public ScriptedAI
         else
             m_uiWarStomp_Timer -= diff;
 
-        // Berserker Charge
+        // Berserker Charge: any player in range, his current target included (live WoW Forever: he charges a solo player
+        // who is tanking him; the VMaNGOS pick skipped the top of his threat list, so solo he never charged)
         if (m_uiBerserkerCharge_Timer < diff)
         {
-            if (Unit* target = SelectTarget(SelectTargetMethod::Random, 1, 0.0f, true))
+            if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0, 40.0f, true))
                 if (DoCast(target, SPELL_BERSERKER_CHARGE) == SPELL_CAST_OK)
                     m_uiBerserkerCharge_Timer = urand(25000, 30000);
         }

@@ -19,6 +19,7 @@
 
 #include "ScriptMgr.h"
 #include "Creature.h"
+#include "CreatureAI.h"
 #include "GameObject.h"
 #include "InstanceScript.h"
 #include "Log.h"
@@ -131,6 +132,7 @@ enum ClassicStratholmeEncounterBosses : uint32
     CSTRAT_ENC_MALOWN = 16,
     CSTRAT_ENC_SKUL = 17,
     CSTRAT_ENC_STONESPINE = 18,
+    CSTRAT_ENC_JARIEN_SOTHOS = 19,
     CSTRAT_ENC_MAX
 };
 
@@ -155,7 +157,9 @@ constexpr ClassicDungeonBossEntry ClassicStratholmeEncounterBossEntries[] =
     { CSTRAT_ENC_EZRA, 11058 }, // Ezra Grimm
     { CSTRAT_ENC_MALOWN, 11143 }, // Postmaster Malown
     { CSTRAT_ENC_SKUL, 10393 }, // Skul
-    { CSTRAT_ENC_STONESPINE, 10809 } // Stonespine
+    { CSTRAT_ENC_STONESPINE, 10809 }, // Stonespine
+    { CSTRAT_ENC_JARIEN_SOTHOS, 16101 }, // Jarien (Dungeon Set 2 summon, client 71346)
+    { CSTRAT_ENC_JARIEN_SOTHOS, 16102 } // Sothos
 };
 }
 
@@ -191,7 +195,8 @@ public:
                 { CSTRAT_ENC_EZRA, {{ 2797 }} },
                 { CSTRAT_ENC_MALOWN, {{ 2798 }} },
                 { CSTRAT_ENC_SKUL, {{ 2799 }} },
-                { CSTRAT_ENC_STONESPINE, {{ 2800 }} }
+                { CSTRAT_ENC_STONESPINE, {{ 2800 }} },
+                { CSTRAT_ENC_JARIEN_SOTHOS, {{ 3760 }} }
             };
             LoadDungeonEncounterData(encounters);
             Initialize();
@@ -1103,7 +1108,45 @@ public:
     }
 };
 
+// Event 5225, the "triggeredEvent" of chest 176248 (Premium Grimm Tobacco, Ezra Grimm's smoke shop): opening the box brings out Ezra
+// Grimm (11058, quest 5214 "The Great Ezra Grimm"; he carries the tobacco). WoW Forever hotfix of 9 December 2026: "Premium Grimm Tobacco
+// should now reliably spawn Ezra Grimm". Once per instance: not while one is alive nearby, not after he has been killed.
+class classic_event_stratholme_premium_grimm_tobacco : public EventScript
+{
+public:
+    classic_event_stratholme_premium_grimm_tobacco() : EventScript("classic_event_stratholme_premium_grimm_tobacco") { }
+
+    static constexpr uint32 NPC_EZRA_GRIMM = 11058;
+
+    // TC: object = the event target (the box), invoker = the player who opened it
+    void OnTrigger(WorldObject* object, WorldObject* invoker, uint32 /*eventId*/) override
+    {
+        Player* player = invoker ? invoker->ToPlayer() : nullptr;
+        if (!player || !object)
+            return;
+
+        InstanceScript* instance = player->GetInstanceScript();
+        if (!instance || instance->GetBossState(CSTRAT_ENC_EZRA) == DONE)
+            return;
+
+        if (player->FindNearestCreature(NPC_EZRA_GRIMM, 100.0f, true))
+            return;
+
+        // where the world's old event_scripts row for 5225 put him (VMaNGOS data, removed by world 2026_12_10_32: it spawned a
+        // second Ezra on every opening of the box)
+        Position pos(3487.05f, -3289.75f, 131.79f);
+        pos.SetOrientation(pos.GetAbsoluteAngle(player));
+
+        if (TempSummon* ezra = object->SummonCreature(NPC_EZRA_GRIMM, pos, TEMPSUMMON_DEAD_DESPAWN))
+        {
+            ezra->setActive(true);
+            ezra->AI()->AttackStart(player);
+        }
+    }
+};
+
 void AddSC_classic_instance_stratholme()
 {
     new classic_instance_stratholme();
+    new classic_event_stratholme_premium_grimm_tobacco();
 }

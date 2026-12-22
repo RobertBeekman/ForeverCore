@@ -431,6 +431,27 @@ class spell_gen_elwynn_lamb : public AuraScript
     }
 };
 
+// 6867 - Tracking Hound (Dog Whistle 3456, its use spell 9515). Guardian::InitStats makes every guardian aggressive, and an aggressive guardian
+// picks the nearest hostile on its own: with nothing in a fight the hound ran 26 y to a prowler 5 s after the whistle, took another one
+// after its owner walked off, and ended 31 y from him (dogwhistle653-1210, bug 653: bots' hounds pulled whole rooms in Shadowfang Keep).
+// It fights for its owner instead: what attacks the owner or the hound, and what the owner attacks (CreatureAI::OnOwnerCombatInteraction),
+// then follows him again (CreatureAI::EnterEvadeMode). Only this pet: the react state of other guardians is left as it is.
+struct npc_pet_gen_tracking_hound : public ScriptedAI
+{
+    npc_pet_gen_tracking_hound(Creature* creature) : ScriptedAI(creature) { }
+
+    // After Guardian::InitStats (Map::SummonCreature runs InitStats, then InitSummon, which calls this).
+    void IsSummonedBy(WorldObject* /*summoner*/) override
+    {
+        me->SetReactState(REACT_DEFENSIVE);
+    }
+
+    void UpdateAI(uint32 /*diff*/) override
+    {
+        UpdateVictim();
+    }
+};
+
 void AddSC_generic_pet_scripts()
 {
     RegisterCreatureAI(npc_pet_gen_pandaren_monk);
@@ -444,6 +465,7 @@ void AddSC_generic_pet_scripts()
     RegisterSpellScript(spell_pet_gen_toxic_wasteling_find_target);
     RegisterSpellScript(spell_pet_gen_toxic_wasteling_devour);
     RegisterCreatureAI(npc_elwynn_forest_wolf);
+    RegisterCreatureAI(npc_pet_gen_tracking_hound);
     RegisterSpellScript(spell_gen_elwynn_forest_wolf);
     RegisterSpellScript(spell_gen_elwynn_lamb);
 }

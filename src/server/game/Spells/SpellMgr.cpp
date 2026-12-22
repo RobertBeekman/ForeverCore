@@ -4222,6 +4222,15 @@ void SpellMgr::LoadSpellInfoCorrections()
 {
     uint32 oldMSTime = getMSTime();
 
+    // Bind (3286), the innkeeper hearthstone bind, also triggers 368736, a later expansion spell that is not in the 1.60.1 client data:
+    // drop only that trigger effect (the bind itself still works) instead of logging an unknown spell on every bind
+    ApplySpellFix({ 3286 }, [](SpellInfo* spellInfo)
+    {
+        for (SpellEffectInfo const& spellEffectInfo : spellInfo->GetEffects())
+            if (spellEffectInfo.IsEffect(SPELL_EFFECT_TRIGGER_SPELL) && spellEffectInfo.TriggerSpell == 368736)
+                const_cast<SpellEffectInfo&>(spellEffectInfo).Effect = SPELL_EFFECT_NONE;
+    });
+
     // Some spells have no amplitude set
     {
         ApplySpellFix({
@@ -4401,6 +4410,17 @@ void SpellMgr::LoadSpellInfoCorrections()
         ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
         {
             spellEffectInfo->ApplyAuraName = SPELL_AURA_MOD_CRIT_PCT;
+        });
+    });
+
+    // Classic 1.60 Prayer of Mending (auras 401877, 1240848, 1240849): the aura's stacks are the jumps left and its amount is the heal of
+    // one jump ("heals them for X ... jumps up to 5 times"). Without this the amount was multiplied by the stacks, and as every jump passes
+    // the amount on, the heal grew 5x, 20x, 60x, 120x over the bounces (GitHub #59: 120k heals in T2)
+    ApplySpellFix({ 401877, 1240848, 1240849 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->EffectAttributes |= SpellEffectAttributes::SuppressPointsStacking;
         });
     });
 
@@ -4933,6 +4953,39 @@ void SpellMgr::LoadSpellInfoCorrections()
         {
             // Add Lava Burst to spells that benefit from it
             spellEffectInfo->SpellClassMask[1] |= 0x1000;
+        });
+    });
+
+    // Revelation (Enchant Weapon - Revelation, Classic 1.60): on live the class buff's +100% crit and its charge also reach spells
+    // the buff's class mask does not name. They spend the charge and crit on their direct hit, and their ticks keep their own
+    // chance (the charge is gone by the first tick). Live combat-log counts: wowsims/forever (MIT) EV-0149.
+    ApplySpellFix({ 1248808 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x00400001; // Fireball, Pyroblast
+            spellEffectInfo->SpellClassMask[1] |= 0x00001000; // Frostfire Bolt
+        });
+    });
+    ApplySpellFix({ 1323392 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x00000004; // Immolate
+        });
+    });
+    ApplySpellFix({ 1323400 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x00000042; // Moonfire, Regrowth
+        });
+    });
+    ApplySpellFix({ 1323418 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x10000000; // Flame Shock
         });
     });
 
